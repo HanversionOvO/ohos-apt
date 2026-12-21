@@ -1,6 +1,6 @@
 # apt-ohos
 
-官网：[https://apt.ohos.wiki](https://apt.ohos.wiki) · 仓库：[HanversionOvO/ohos-apt](https://github.com/HanversionOvO/ohos-apt)
+官网：[https://apt.ohos.wiki](https://apt.ohos.wiki) · GitHub：[HanversionOvO/ohos-apt](https://github.com/HanversionOvO/ohos-apt) · GitCode：[MikannQAQ/ohos-apt](https://gitcode.com/MikannQAQ/ohos-apt)
 
 面向 **鸿蒙 PC（HarmonyOS, AArch64）** 的原生 **APT 包管理器**。无需 Root、无需虚拟机与容器，在鸿蒙终端中直接使用标准 `apt` 命令安装并原生运行 Linux ARM64 软件包与命令行工具。
 
@@ -12,13 +12,17 @@
 curl -fsSL https://apt.ohos.wiki/install.sh | bash
 ```
 
-或使用 GitHub 直连源：
+或按网络线路直连 GitCode（国内推荐）/ GitHub：
 
 ```bash
+# GitCode 国内直连
+curl -fsSL https://gitcode.com/MikannQAQ/ohos-apt/releases/download/v1.0.0/install.sh | bash
+
+# GitHub 直连
 curl -fsSL https://raw.githubusercontent.com/HanversionOvO/ohos-apt/main/install.sh | bash
 ```
 
-安装脚本会自动拉起交互式全屏 TUI（`apt-ohos`）与纯 Rust 部署引擎（`apt-ohos-engine`）：
+安装脚本会自动并行测速并在 **GitCode** 与 **GitHub** 之间优选最快线路（也可通过 `APT_OHOS_SOURCE=gitcode` 或 `APT_OHOS_SOURCE=github` 手动指定），随后拉起交互式全屏 TUI（`apt-ohos`）与纯 Rust 部署引擎（`apt-ohos-engine`）：
 - 交互式选择软件源与安装目录，自动写入 `~/.zshrc` 环境变量并展示实时进度；
 - 支持可选安装图形显示支持组件（默认不勾选）；
 - 安装完成后，随时运行 `apt-ohos` 可管理当前环境、检查配置、控制服务或一键完整卸载。

@@ -323,6 +323,7 @@
     <div class="buttons">
       <button class="btn btn-brand" id="install-btn" type="button">一键安装</button>
       <a class="btn btn-neutral" href="https://github.com/HanversionOvO/ohos-apt" target="_blank" rel="noopener">GitHub</a>
+      <a class="btn btn-neutral" href="https://gitcode.com/MikannQAQ/ohos-apt" target="_blank" rel="noopener">GitCode</a>
       <a class="btn btn-neutral" href="https://github.com/HanversionOvO/ohos-apt/releases" target="_blank" rel="noopener">Releases</a>
     </div>
 
@@ -333,6 +334,8 @@
     </div>
     <div class="src-row">
       <button class="src-btn active" data-src="mirror" type="button">apt.ohos.wiki</button>
+      <span>·</span>
+      <button class="src-btn" data-src="gitcode" type="button">GitCode</button>
       <span>·</span>
       <button class="src-btn" data-src="github" type="button">GitHub</button>
     </div>
@@ -719,6 +722,7 @@
       /* Source Switch & Copy */
       const cmds = {
         mirror: "curl -fsSL https://apt.ohos.wiki/install.sh | bash",
+        gitcode: "curl -fsSL https://gitcode.com/MikannQAQ/ohos-apt/releases/download/v1.0.0/install.sh | bash",
         github: "curl -fsSL https://raw.githubusercontent.com/HanversionOvO/ohos-apt/main/install.sh | bash"
       };
       const installCmd = document.getElementById("install-cmd");

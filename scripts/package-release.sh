@@ -91,9 +91,13 @@ tar -C "$STAGE" -czf "$DIST_DIR/apt-ohos-runtime-arm64.tar.gz" .
 cp -f "$UNSIGNED_HAP" "$DIST_DIR/apt-ohos-display-unsigned.hap"
 chmod 0644 "$DIST_DIR/apt-ohos-display-unsigned.hap"
 
-# Keep website/install.sh synced with root install.sh for Cloudflare Pages
-if [[ -d "$PROJECT_DIR/website" && -f "$PROJECT_DIR/install.sh" ]]; then
-    cp -f "$PROJECT_DIR/install.sh" "$PROJECT_DIR/website/install.sh"
+# Keep website/install.sh and dist/install.sh synced with root install.sh
+if [[ -f "$PROJECT_DIR/install.sh" ]]; then
+    cp -f "$PROJECT_DIR/install.sh" "$DIST_DIR/install.sh"
+    chmod 0755 "$DIST_DIR/install.sh"
+    if [[ -d "$PROJECT_DIR/website" ]]; then
+        cp -f "$PROJECT_DIR/install.sh" "$PROJECT_DIR/website/install.sh"
+    fi
 fi
 
 echo "==> [5/5] Generating SHA256SUMS..."

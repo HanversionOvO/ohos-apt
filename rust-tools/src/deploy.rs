@@ -12,12 +12,21 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 pub const DEFAULT_ROOT: &str = "/opt/apt-ohos";
 pub const DEFAULT_MIRROR: &str = "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports";
 pub const UBUNTU_TAR_NAME: &str = "ubuntu-base-24.04.5-base-arm64.tar.gz";
 pub const RUNTIME_TAR_NAME: &str = "apt-ohos-runtime-arm64.tar.gz";
 pub const UNSIGNED_HAP_NAME: &str = "apt-ohos-display-unsigned.hap";
+
+const DEFAULT_RELEASE_VERSION: &str = "v1.0.0";
+const GITCODE_RELEASE_BASE: &str = "https://gitcode.com/MikannQAQ/ohos-apt/releases/download/v1.0.0";
+const GITHUB_RELEASE_BASE: &str = "https://github.com/HanversionOvO/ohos-apt/releases/download/v1.0.0";
+const SITE_RELEASE_BASE: &str = "https://apt.ohos.wiki/releases/download/v1.0.0";
+
+static PROBED_RELEASE_BASES: OnceLock<Vec<String>> = OnceLock::new();
 
 const RC_BEGIN: &str = "# >>> apt-ohos >>>";
 const RC_END: &str = "# <<< apt-ohos <<<";
@@ -181,12 +190,103 @@ fn download_file(url: &str, dest: &Path, emitter: &EventEmitter) -> Result<(), S
     Ok(())
 }
 
+fn probe_release_origin(base: &str) -> Option<u128> {
+    let url = format!("{}/SHA256SUMS", base.trim_end_matches('/'));
+    let curl = find_host_tool("curl").unwrap_or_else(|| PathBuf::from("curl"));
+    let started = Instant::now();
+    let out = Command::new(curl)
+        .args(["-fsSL", "--connect-timeout", "3", "--max-time", "5", &url])
+        .env("PATH", host_path_env())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    if body.contains("apt-ohos-engine-ohos-arm64") {
+        Some(started.elapsed().as_millis())
+    } else {
+        None
+    }
+}
+
+fn select_auto_release_bases(emitter: &EventEmitter) -> Vec<String> {
+    let pref = env::var("APT_OHOS_SOURCE").unwrap_or_else(|_| "auto".to_string());
+    let ver = env::var("APT_OHOS_VERSION")
+        .ok()
+        .filter(|v| !v.is_empty() && v != "latest")
+        .unwrap_or_else(|| DEFAULT_RELEASE_VERSION.to_string());
+    let gc_base = if ver == DEFAULT_RELEASE_VERSION {
+        GITCODE_RELEASE_BASE.to_string()
+    } else {
+        format!("https://gitcode.com/MikannQAQ/ohos-apt/releases/download/{}", ver)
+    };
+    let gh_base = if ver == DEFAULT_RELEASE_VERSION {
+        GITHUB_RELEASE_BASE.to_string()
+    } else {
+        format!("https://github.com/HanversionOvO/ohos-apt/releases/download/{}", ver)
+    };
+    let site_base = if ver == DEFAULT_RELEASE_VERSION {
+        SITE_RELEASE_BASE.to_string()
+    } else {
+        format!("https://apt.ohos.wiki/releases/download/{}", ver)
+    };
+
+    if pref.eq_ignore_ascii_case("gitcode") {
+        return vec![gc_base, gh_base, site_base];
+    }
+    if pref.eq_ignore_ascii_case("github") {
+        return vec![gh_base, gc_base, site_base];
+    }
+
+    PROBED_RELEASE_BASES
+        .get_or_init(|| {
+            emitter.log("正在并行检测 GitCode / GitHub 线路延迟...");
+            let gc_clone = gc_base.clone();
+            let gh_clone = gh_base.clone();
+            let t_gc = std::thread::spawn(move || probe_release_origin(&gc_clone));
+            let t_gh = std::thread::spawn(move || probe_release_origin(&gh_clone));
+            let gc_ms = t_gc.join().ok().flatten();
+            let gh_ms = t_gh.join().ok().flatten();
+            match (gc_ms, gh_ms) {
+                (Some(g), Some(h)) if g <= h => {
+                    emitter.log(&format!("自动选路: GitCode ({}ms) 优先于 GitHub ({}ms)", g, h));
+                    vec![gc_base, gh_base, site_base]
+                }
+                (Some(g), Some(h)) => {
+                    emitter.log(&format!("自动选路: GitHub ({}ms) 优先于 GitCode ({}ms)", h, g));
+                    vec![gh_base, gc_base, site_base]
+                }
+                (Some(g), None) => {
+                    emitter.log(&format!("自动选路: GitCode ({}ms) [GitHub 不可达]", g));
+                    vec![gc_base, gh_base, site_base]
+                }
+                (None, Some(h)) => {
+                    emitter.log(&format!("自动选路: GitHub ({}ms) [GitCode 不可达]", h));
+                    vec![gh_base, gc_base, site_base]
+                }
+                (None, None) => {
+                    emitter.log("直连测速超时，使用 apt.ohos.wiki -> GitCode -> GitHub 回退顺序");
+                    vec![site_base, gc_base, gh_base]
+                }
+            }
+        })
+        .clone()
+}
+
+fn default_release_urls(filename: &str, emitter: &EventEmitter) -> Vec<String> {
+    select_auto_release_bases(emitter)
+        .into_iter()
+        .map(|b| format!("{}/{}", b.trim_end_matches('/'), filename))
+        .collect()
+}
+
 fn resolve_artifact(
     filename: &str,
     dist_dir: &Option<PathBuf>,
     release_base: &Option<String>,
     cache_dir: &Path,
-    extra_urls: &[&str],
+    extra_urls: &[String],
     emitter: &EventEmitter,
 ) -> Result<PathBuf, String> {
     if let Some(dir) = dist_dir {
@@ -223,6 +323,14 @@ fn resolve_artifact(
             push_unique(format!("{}/{}", base.trim_end_matches('/'), filename));
         }
     }
+    if let Ok(fbs) = env::var("APT_OHOS_FALLBACK_BASES") {
+        for b in fbs.split(',') {
+            let b = b.trim();
+            if !b.is_empty() {
+                push_unique(format!("{}/{}", b.trim_end_matches('/'), filename));
+            }
+        }
+    }
     // Check saved installer source config (~/.apt-ohos-source) for subsequent TUI runs
     if let Ok(saved) = fs::read_to_string(home_dir().join(".apt-ohos-source")) {
         for line in saved.lines() {
@@ -239,10 +347,18 @@ fn resolve_artifact(
                     push_unique(format!("{}/{}", b.trim_end_matches('/'), filename));
                 }
             }
+            if let Some(fbs) = line.strip_prefix("APT_OHOS_FALLBACK_BASES=") {
+                for b in fbs.split(',') {
+                    let b = b.trim();
+                    if !b.is_empty() {
+                        push_unique(format!("{}/{}", b.trim_end_matches('/'), filename));
+                    }
+                }
+            }
         }
     }
     for u in extra_urls {
-        push_unique((*u).to_string());
+        push_unique(u.clone());
     }
 
     let mut last_err = format!("未找到 {}，且未配置下载地址", filename);
@@ -540,20 +656,19 @@ pub fn install_gui_stack(
 
     // Sign & install HarmonyOS GUI display HAP
     if !skip_hap {
-        let hap_fallback_urls = [
-            "https://apt.ohos.wiki/releases/latest/download/apt-ohos-display-unsigned.hap",
-            "https://github.com/HanversionOvO/ohos-apt/releases/latest/download/apt-ohos-display-unsigned.hap",
-        ];
         let resolved_hap = match hap_path {
             Some(p) => p.to_path_buf(),
-            None => resolve_artifact(
-                UNSIGNED_HAP_NAME,
-                dist_dir,
-                release_base,
-                cache_dir,
-                &hap_fallback_urls,
-                emitter,
-            )?,
+            None => {
+                let hap_fallback_urls = default_release_urls(UNSIGNED_HAP_NAME, emitter);
+                resolve_artifact(
+                    UNSIGNED_HAP_NAME,
+                    dist_dir,
+                    release_base,
+                    cache_dir,
+                    &hap_fallback_urls,
+                    emitter,
+                )?
+            }
         };
         sign_and_install_hap(&resolved_hap, force_hap_sign, emitter)?;
     }
@@ -577,14 +692,11 @@ pub fn install_full(cfg: &InstallConfig, emitter: &EventEmitter) -> Result<(), S
     emitter.progress(5, "检查目标目录与制品...");
     fs::create_dir_all(&cfg.cache_dir).map_err(|e| e.to_string())?;
 
-    let ubuntu_urls = [
-        "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cdimage/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz",
-        "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz",
+    let ubuntu_urls: Vec<String> = vec![
+        "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cdimage/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz".to_string(),
+        "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz".to_string(),
     ];
-    let runtime_fallback_urls = [
-        "https://apt.ohos.wiki/releases/latest/download/apt-ohos-runtime-arm64.tar.gz",
-        "https://github.com/HanversionOvO/ohos-apt/releases/latest/download/apt-ohos-runtime-arm64.tar.gz",
-    ];
+    let runtime_fallback_urls = default_release_urls(RUNTIME_TAR_NAME, emitter);
     let runtime_tar = resolve_artifact(
         RUNTIME_TAR_NAME,
         &cfg.dist_dir,
@@ -593,7 +705,7 @@ pub fn install_full(cfg: &InstallConfig, emitter: &EventEmitter) -> Result<(), S
         &runtime_fallback_urls,
         emitter,
     )?;
-    emitter.progress(12, "准备 Ubuntu 24.04 ARM64 基础镜像...");
+    emitter.progress(12, "准备基础根文件系统镜像...");
     let ubuntu_tar = resolve_artifact(
         UBUNTU_TAR_NAME,
         &cfg.dist_dir,
@@ -603,12 +715,13 @@ pub fn install_full(cfg: &InstallConfig, emitter: &EventEmitter) -> Result<(), S
         emitter,
     )?;
     let hap_file = if cfg.with_gui && !cfg.skip_hap {
+        let hap_urls = default_release_urls(UNSIGNED_HAP_NAME, emitter);
         Some(resolve_artifact(
             UNSIGNED_HAP_NAME,
             &cfg.dist_dir,
             &cfg.release_base,
             &cfg.cache_dir,
-            &[],
+            &hap_urls,
             emitter,
         )?)
     } else {
