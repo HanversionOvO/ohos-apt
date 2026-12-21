@@ -8,8 +8,8 @@ use crate::deploy::{
     GLIBC_CORE_LIBS, RUNTIME_TAR_NAME, UNSIGNED_HAP_NAME,
 };
 use crate::hap::{
-    check_auth_status, find_host_tool, home_dir, host_path_env, is_hap_installed,
-    query_installed_hap_version, sign_and_install_hap,
+    check_auth_status, ensure_hdc_target, find_host_tool, home_dir, host_path_env,
+    is_hap_installed_on_target, query_installed_hap_version_on_target, sign_and_install_hap,
 };
 use crate::json::{json_opt_str, json_str, EventEmitter};
 use std::env;
@@ -312,8 +312,15 @@ pub fn check_update(
         && meta.runtime_sha256 != manifest.runtime_sha256;
     let runtime_needs_update = root_installed && (ver_newer || runtime_diff);
 
-    let hap_ver_info = query_installed_hap_version();
-    let hap_installed = hap_ver_info.is_some() || is_hap_installed();
+    let hdc_target = ensure_hdc_target().ok();
+    let hap_ver_info = hdc_target
+        .as_deref()
+        .and_then(query_installed_hap_version_on_target);
+    let hap_installed = hap_ver_info.is_some()
+        || hdc_target
+            .as_deref()
+            .map(is_hap_installed_on_target)
+            .unwrap_or(false);
     let (installed_hap_version, installed_hap_version_code) = match hap_ver_info {
         Some((v, c)) => (Some(v), c),
         None => (None, 0),

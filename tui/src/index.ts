@@ -21,6 +21,7 @@ import {
   MIRROR_PRESETS,
   SystemStatus,
   UpdateInfo,
+  connectHdcTarget,
   defaultBinDir,
   defaultRoot,
   findCoreBinary,
@@ -83,9 +84,11 @@ function printCliHelp(): void {
     --mirror <url>             Ubuntu APT 镜像源
     --with-gui                 同时安装 Linux GUI + Maleoon 916 GPU 与自动签装 HAP（默认不启用）
     --skip-hap                 安装 GUI 但跳过 HAP 签装
+    --hdc-target <IP:端口|端口> 指定本机 HDC 无线调试地址（覆盖动态探测，也可设 APT_OHOS_HDC_TARGET）
     --dist-dir <dir>           本地 Release 制品目录
-    --release-base <url>       自定义 GitHub Release 下载基址
+    --release-base <url>       自定义 Release 下载基址
   apt-ohos gui-install         单独安装 Linux GUI + GPU 与自动签装 HAP
+  apt-ohos hdc-connect [地址]  自动动态探测或手动连接本机 HDC 无线调试端口（如 127.0.0.1:39599 或 39599）
   apt-ohos setup-signing-tools 一键自动安装缺失的 HAP 签名工具链（HarmonyBrew / hdc / hap-sign-tool / devecocli）
   apt-ohos update [选项]       检查并无损原地更新 apt-ohos、核心运行时与已安装的 HAP
     --check                    仅检查版本差异（不执行更新）
@@ -102,7 +105,16 @@ function printCliHelp(): void {
   apt-ohos relocate|sign|translate|info|ld-wrap|strip-wrap ...`);
 }
 
-async function handleNonInteractive(argv: string[]): Promise<boolean> {
+async function handleNonInteractive(rawArgv: string[]): Promise<boolean> {
+  if (rawArgv.length === 0) return false;
+  const argv: string[] = [];
+  for (let i = 0; i < rawArgv.length; i++) {
+    if (rawArgv[i] === "--hdc-target" && i + 1 < rawArgv.length) {
+      process.env.APT_OHOS_HDC_TARGET = rawArgv[++i];
+    } else {
+      argv.push(rawArgv[i]);
+    }
+  }
   if (argv.length === 0) return false;
   const sub = argv[0];
   const rest = argv.slice(1);
@@ -212,7 +224,7 @@ async function handleNonInteractive(argv: string[]): Promise<boolean> {
     process.exit(await proc.exited);
   }
 
-  if (sub === "gui-install" || sub === "setup-signing-tools" || sub === "repair" || sub === "hap-sign-install" || sub === "service" || sub === "set-mirror" || sub === "configure-env") {
+  if (sub === "gui-install" || sub === "hdc-connect" || sub === "setup-signing-tools" || sub === "repair" || sub === "hap-sign-install" || sub === "service" || sub === "set-mirror" || sub === "configure-env") {
     const engine = findEngineBinary();
     const proc = Bun.spawn([engine, ...argv], {
       stdin: "inherit",
@@ -273,9 +285,11 @@ interface AppState {
   withGui: boolean; // MUST default to false per user requirement!
   wizardCursor: number;
   editingRoot: boolean;
-  // Huawei auth guide return intent
+  // Huawei auth & HDC device guide return intent
   authReturnTarget: "wizard-install" | "gui-panel-install" | "dashboard" | "self-update" | "hap-update";
   authNotice: string;
+  editingHdc: boolean;
+  hdcInput: string;
   updateInfo: UpdateInfo | null;
   // Progress screen
   taskTitle: string;
@@ -318,6 +332,8 @@ class FullscreenTui {
       editingRoot: false,
       authReturnTarget: "wizard-install",
       authNotice: "",
+      editingHdc: false,
+      hdcInput: "",
       updateInfo: null,
       taskTitle: "",
       steps: [],
@@ -521,6 +537,30 @@ class FullscreenTui {
       return;
     }
 
+    // Text editing mode for dynamic/manual HDC target (IP:Port or Port)
+    if (this.state.screen === "huawei-auth" && this.state.editingHdc) {
+      if (seq === "\x1b") {
+        this.state.editingHdc = false;
+        this.render();
+        return;
+      }
+      if (seq === "\r" || seq === "\n") {
+        this.state.editingHdc = false;
+        void this.triggerHdcConnect(this.state.hdcInput);
+        return;
+      }
+      if (seq === "\x7f" || seq === "\b") {
+        this.state.hdcInput = this.state.hdcInput.slice(0, -1);
+        this.render();
+        return;
+      }
+      if (seq.length === 1 && seq >= " " && seq <= "~") {
+        this.state.hdcInput += seq;
+        this.render();
+      }
+      return;
+    }
+
     switch (this.state.screen) {
       case "wizard":
         this.handleWizardKey(seq);
@@ -598,14 +638,71 @@ class FullscreenTui {
     }
   }
 
+  private openHdcEditor(): void {
+    const auth = this.state.auth;
+    this.state.hdcInput =
+      auth?.hdcTarget ||
+      (auth?.hdcDetectedPort ? `127.0.0.1:${auth.hdcDetectedPort}` : "127.0.0.1:");
+    this.state.editingHdc = true;
+    this.render();
+  }
+
+  private buildAuthMissingNotice(context: string): string {
+    const auth = this.state.auth;
+    if (!auth?.signingToolsReady) {
+      return `${context}需要签名工具链（devecocli / hdc / hap-sign-tool），按 Enter 一键自动安装，或按 S 跳过 HAP。`;
+    }
+    if (!auth.loggedIn) {
+      return `${context}需要登录华为开发者账号以自动申请调试证书与 Profile，按 Enter 立即登录。`;
+    }
+    if (!auth.hdcTarget) {
+      return auth.hdcDetectedPort
+        ? `已动态探测到系统调试端口 ${auth.hdcDetectedPort}，但 HDC 尚未完成连接。请确认「无线调试」已开启并允许授权，按 Enter/T 连接或修改端口。`
+        : `${context}需要连接本机 HDC 无线调试。请开启「设置 → 系统 → 开发者选项 → 无线调试」，按 Enter/T 输入当前动态端口。`;
+    }
+    return `工具链、华为账号 (${auth.user}) 与本机 HDC (${auth.hdcTarget}) 均已就绪！按 C 或 Enter 继续。`;
+  }
+
+  private continueFromAuth(): void {
+    if (this.state.authReturnTarget === "wizard-install") {
+      void this.executeInstall(false);
+    } else if (this.state.authReturnTarget === "gui-panel-install") {
+      void this.executeGuiInstall(false);
+    } else if (this.state.authReturnTarget === "self-update") {
+      void this.executeSelfUpdate(false, false);
+    } else if (this.state.authReturnTarget === "hap-update") {
+      void this.executeSelfUpdate(false, true);
+    } else {
+      this.state.screen = "dashboard";
+      this.render();
+    }
+  }
+
+  private async triggerHdcConnect(rawAddr: string): Promise<void> {
+    const addr = rawAddr.trim() || "auto";
+    this.state.authNotice = `正在尝试连接本机 HDC (${addr === "auto" ? "自动动态探测" : addr})...`;
+    this.render();
+    const res = await connectHdcTarget(addr);
+    this.state.auth = await queryAuth();
+    await this.refreshStatus();
+    if (res.ok && this.state.auth.hdcTarget) {
+      if (this.state.auth.signingToolsReady && this.state.auth.loggedIn && this.state.authReturnTarget !== "dashboard") {
+        this.state.authNotice = `✓ 本机 HDC 已连接 (${this.state.auth.hdcTarget})，所有条件已就绪！按 Enter / C 继续。`;
+      } else {
+        this.state.authNotice = `✓ 本机 HDC 已连接 (${this.state.auth.hdcTarget})！`;
+      }
+    } else {
+      this.state.authNotice = `✗ ${res.message}`;
+    }
+    this.render();
+  }
+
   private async beginWizardInstall(): Promise<void> {
     if (this.state.withGui) {
       this.state.auth = await queryAuth();
-      if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn) {
+      if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn || !this.state.auth.hdcTarget) {
         this.state.authReturnTarget = "wizard-install";
-        this.state.authNotice = !this.state.auth.signingToolsReady
-          ? "您已勾选可选 GUI 显示容器，但当前未检测到完整签名工具链（devecocli / hdc / hap-sign-tool）。按 Enter 可一键自动安装，或按 S 跳过 HAP 仅安装核心环境。"
-          : "您已勾选可选 GUI 显示容器，需要登录华为开发者账号以自动申请调试证书并签装显示容器 HAP。";
+        this.state.authNotice = this.buildAuthMissingNotice("安装并自动签装可选 GUI 显示容器");
         this.state.screen = "huawei-auth";
         this.render();
         return;
@@ -616,6 +713,7 @@ class FullscreenTui {
 
   private handleHuaweiAuthKey(seq: string): void {
     if (seq === "\x1b" || seq === "q" || seq === "Q") {
+      this.state.editingHdc = false;
       this.state.screen = this.state.authReturnTarget === "wizard-install"
         ? "wizard"
         : this.state.authReturnTarget === "gui-panel-install" || this.state.authReturnTarget === "hap-update"
@@ -624,9 +722,24 @@ class FullscreenTui {
       this.render();
       return;
     }
+    if (seq === "t" || seq === "T") {
+      if (!this.state.auth?.hasHdc) {
+        this.state.authNotice = "当前尚未安装 hdc 工具，请先按 I 一键安装签名工具链。";
+        this.render();
+      } else {
+        this.openHdcEditor();
+      }
+      return;
+    }
     if (seq === "\r" || seq === "\n") {
       if (!this.state.auth?.signingToolsReady) {
         void this.triggerInstallSigningTools();
+      } else if (!this.state.auth.loggedIn) {
+        void this.triggerHuaweiLogin();
+      } else if (!this.state.auth.hdcTarget) {
+        this.openHdcEditor();
+      } else if (this.state.authReturnTarget !== "dashboard") {
+        this.continueFromAuth();
       } else {
         void this.triggerHuaweiLogin();
       }
@@ -638,27 +751,18 @@ class FullscreenTui {
     }
     if (seq === "r" || seq === "R") {
       void (async () => {
+        this.state.authNotice = "正在重新检测签名工具、华为账号与动态 HDC 端口...";
+        this.render();
         this.state.auth = await queryAuth();
-        if (this.state.auth.loggedIn) {
-          this.state.authNotice = `检测到华为账号已登录: ${this.state.auth.user}！按 C 继续，或按 Enter 重新登录。`;
-          if (this.state.authReturnTarget === "wizard-install") {
-            void this.executeInstall(false);
-            return;
-          }
-          if (this.state.authReturnTarget === "gui-panel-install") {
-            void this.executeGuiInstall(false);
-            return;
-          }
-          if (this.state.authReturnTarget === "self-update") {
-            void this.executeSelfUpdate(false, false);
-            return;
-          }
-          if (this.state.authReturnTarget === "hap-update") {
-            void this.executeSelfUpdate(false, true);
+        await this.refreshStatus();
+        if (this.state.auth.signingToolsReady && this.state.auth.loggedIn && this.state.auth.hdcTarget) {
+          this.state.authNotice = `✓ 全部就绪：华为账号 (${this.state.auth.user}) · 本机 HDC (${this.state.auth.hdcTarget})！`;
+          if (this.state.authReturnTarget !== "dashboard") {
+            this.continueFromAuth();
             return;
           }
         } else {
-          this.state.authNotice = "仍未检测到已登录的华为账号，请按 Enter 执行登录。";
+          this.state.authNotice = this.buildAuthMissingNotice("自动签装 HAP ");
         }
         this.render();
       })();
@@ -674,19 +778,8 @@ class FullscreenTui {
       }
       return;
     }
-    if ((seq === "c" || seq === "C") && this.state.auth?.loggedIn) {
-      if (this.state.authReturnTarget === "wizard-install") {
-        void this.executeInstall(false);
-      } else if (this.state.authReturnTarget === "gui-panel-install") {
-        void this.executeGuiInstall(false);
-      } else if (this.state.authReturnTarget === "self-update") {
-        void this.executeSelfUpdate(false, false);
-      } else if (this.state.authReturnTarget === "hap-update") {
-        void this.executeSelfUpdate(false, true);
-      } else {
-        this.state.screen = "dashboard";
-        this.render();
-      }
+    if ((seq === "c" || seq === "C") && this.state.auth?.signingToolsReady && this.state.auth?.loggedIn && this.state.auth?.hdcTarget) {
+      this.continueFromAuth();
     }
   }
 
@@ -696,9 +789,7 @@ class FullscreenTui {
     ]);
     this.state.auth = await queryAuth();
     if (this.state.auth.signingToolsReady) {
-      this.state.authNotice = this.state.auth.loggedIn
-        ? `签名工具链已就绪且已登录华为账号 (${this.state.auth.user})！按 C 继续。`
-        : "签名工具链已安装就绪！现在按 Enter 启动华为开发者账号登录。";
+      this.state.authNotice = this.buildAuthMissingNotice("签名工具链已就绪；继续签装 HAP ");
       this.state.screen = "huawei-auth";
       this.render();
     }
@@ -719,20 +810,13 @@ class FullscreenTui {
     this.state.auth = await queryAuth();
     await this.refreshStatus();
     if (this.state.auth.loggedIn) {
-      if (this.state.authReturnTarget === "wizard-install") {
-        void this.executeInstall(false);
+      if (!this.state.auth.hdcTarget && this.state.authReturnTarget !== "dashboard") {
+        this.state.authNotice = this.buildAuthMissingNotice("华为账号已登录；签装 HAP 还");
+        this.render();
         return;
       }
-      if (this.state.authReturnTarget === "gui-panel-install") {
-        void this.executeGuiInstall(false);
-        return;
-      }
-      if (this.state.authReturnTarget === "self-update") {
-        void this.executeSelfUpdate(false, false);
-        return;
-      }
-      if (this.state.authReturnTarget === "hap-update") {
-        void this.executeSelfUpdate(false, true);
+      if (this.state.authReturnTarget !== "dashboard") {
+        this.continueFromAuth();
         return;
       }
       this.state.toast = { text: `华为账号登录成功: ${this.state.auth.user}`, tone: "ok" };
@@ -873,11 +957,9 @@ class FullscreenTui {
         }
         if (info.hapNeedsUpdate) {
           this.state.auth = await queryAuth();
-          if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn) {
+          if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn || !this.state.auth.hdcTarget) {
             this.state.authReturnTarget = "self-update";
-            this.state.authNotice = !this.state.auth.signingToolsReady
-              ? `检测到图形容器 HAP 有新版本 (${info.latestHapVersion})，当前缺少签名工具链；按 Enter 一键补齐，或按 S 跳过 HAP 仅更新 CLI/运行时。`
-              : `检测到图形容器 HAP 有新版本 (${info.latestHapVersion})，请先登录华为开发者账号以自动重签升级（或按 S 跳过 HAP 仅更新 CLI/运行时）。`;
+            this.state.authNotice = this.buildAuthMissingNotice(`升级图形容器 HAP (${info.latestHapVersion}) `);
             this.state.screen = "huawei-auth";
             this.render();
             return;
@@ -917,9 +999,9 @@ class FullscreenTui {
       case 7:
         this.state.auth = await queryAuth();
         this.state.authReturnTarget = "dashboard";
-        this.state.authNotice = this.state.auth.loggedIn
-          ? `当前已登录华为开发者账号: ${this.state.auth.user}。可按 Enter 重新登录，或按 Esc 返回。`
-          : "当前未登录华为开发者账号。按 Enter 启动登录流程。";
+        this.state.authNotice = this.state.auth.loggedIn && this.state.auth.hdcTarget
+          ? `当前已登录 (${this.state.auth.user}) 且本机 HDC 已连接 (${this.state.auth.hdcTarget})。可按 T 切换 HDC 端口或按 Enter 重新登录。`
+          : this.buildAuthMissingNotice("华为账号与本机 HDC 调试配置");
         this.state.screen = "huawei-auth";
         this.render();
         break;
@@ -956,6 +1038,7 @@ class FullscreenTui {
     "一键安装 / 补齐图形组件并自动签装 HAP",
     "检查并原地更新显示容器 HAP (com.aptohos.display)",
     "仅重新申请签名证书并签装显示容器 HAP (com.aptohos.display)",
+    "连接 / 切换本机 HDC 无线调试端口（动态获取或手动输入）",
     "启动 GPU + GUI 后台服务 (apt-ohos-gpu & apt-ohos-gui)",
     "重启 GPU + GUI 后台服务",
     "停止 GPU + GUI 后台服务",
@@ -990,11 +1073,9 @@ class FullscreenTui {
     switch (idx) {
       case 0: {
         this.state.auth = await queryAuth();
-        if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn) {
+        if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn || !this.state.auth.hdcTarget) {
           this.state.authReturnTarget = "gui-panel-install";
-          this.state.authNotice = !this.state.auth.signingToolsReady
-            ? "安装并自动签装显示容器 HAP 需要签名工具链（devecocli / hdc / hap-sign-tool），按 Enter 可一键自动安装。"
-            : "安装 Linux GUI 与自动签装 HAP 前，请先登录华为开发者账号。";
+          this.state.authNotice = this.buildAuthMissingNotice("安装并自动签装显示容器 HAP ");
           this.state.screen = "huawei-auth";
           this.render();
           return;
@@ -1004,11 +1085,9 @@ class FullscreenTui {
       }
       case 1: {
         this.state.auth = await queryAuth();
-        if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn) {
+        if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn || !this.state.auth.hdcTarget) {
           this.state.authReturnTarget = "hap-update";
-          this.state.authNotice = !this.state.auth.signingToolsReady
-            ? "更新并重签显示容器 HAP 需要签名工具链，按 Enter 一键自动安装。"
-            : "更新并重签显示容器 HAP 前需要先登录华为开发者账号。";
+          this.state.authNotice = this.buildAuthMissingNotice("更新并重签显示容器 HAP ");
           this.state.screen = "huawei-auth";
           this.render();
           return;
@@ -1018,11 +1097,9 @@ class FullscreenTui {
       }
       case 2: {
         this.state.auth = await queryAuth();
-        if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn) {
+        if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn || !this.state.auth.hdcTarget) {
           this.state.authReturnTarget = "gui-panel-install";
-          this.state.authNotice = !this.state.auth.signingToolsReady
-            ? "签装 HAP 需要签名工具链，按 Enter 一键自动安装。"
-            : "签装 HAP 前需要先登录华为开发者账号。";
+          this.state.authNotice = this.buildAuthMissingNotice("重签并安装显示容器 HAP ");
           this.state.screen = "huawei-auth";
           this.render();
           return;
@@ -1034,18 +1111,31 @@ class FullscreenTui {
         break;
       }
       case 3:
-        await this.runStreamedTask("启动 GPU 与无缝 GUI 服务", ["service", "start", "all", "--root", root]);
+        this.state.auth = await queryAuth();
+        this.state.authReturnTarget = "gui-panel-install";
+        this.state.authNotice = this.state.auth.hdcTarget
+          ? `当前已连接本机 HDC: ${this.state.auth.hdcTarget}。可直接输入新的动态端口或按 Esc 返回。`
+          : this.buildAuthMissingNotice("连接本机 HDC 无线调试");
+        this.state.screen = "huawei-auth";
+        if (this.state.auth.hasHdc) {
+          this.openHdcEditor();
+        } else {
+          this.render();
+        }
         break;
       case 4:
-        await this.runStreamedTask("重启 GPU 与无缝 GUI 服务", ["service", "restart", "all", "--root", root]);
+        await this.runStreamedTask("启动 GPU 与无缝 GUI 服务", ["service", "start", "all", "--root", root]);
         break;
       case 5:
-        await this.runStreamedTask("停止 GPU 与无缝 GUI 服务", ["service", "stop", "all", "--root", root]);
+        await this.runStreamedTask("重启 GPU 与无缝 GUI 服务", ["service", "restart", "all", "--root", root]);
         break;
       case 6:
-        await this.runStreamedTask("卸载 GUI 显示容器 HAP", ["hap-uninstall"]);
+        await this.runStreamedTask("停止 GPU 与无缝 GUI 服务", ["service", "stop", "all", "--root", root]);
         break;
       case 7:
+        await this.runStreamedTask("卸载 GUI 显示容器 HAP", ["hap-uninstall"]);
+        break;
+      case 8:
         this.state.screen = "dashboard";
         this.render();
         break;
@@ -1270,8 +1360,10 @@ class FullscreenTui {
         body = this.renderWizard(cols);
         break;
       case "huawei-auth":
-        subtitle = "华为开发者账号登录引导（HAP 自动签名）";
-        hints = "Enter 启动华为账号登录  │  R 重新检测状态  │  S 跳过 HAP 签装  │  Esc 返回";
+        subtitle = "华为开发者账号与本机 HDC 无线调试引导（HAP 自动签名）";
+        hints = this.state.editingHdc
+          ? "输入 IP:端口 或仅端口号  │  Enter 立即连接  │  Esc 取消输入"
+          : "Enter 执行下一步  │  T 输入/连接 HDC 端口  │  R 重新探测  │  S 跳过 HAP  │  Esc 返回";
         body = this.renderHuaweiAuth(cols);
         break;
       case "progress":
@@ -1403,18 +1495,38 @@ class FullscreenTui {
   }
 
   private renderHuaweiAuth(cols: number): string[] {
-    const w = Math.min(cols - 4, 92);
+    const w = Math.min(cols - 4, 96);
     const indent = " ".repeat(Math.max(1, Math.floor((cols - w) / 2)));
     const auth = this.state.auth;
+    const deviceDesc = auth?.hdcTarget
+      ? auth.hdcTarget
+      : auth?.hdcDetectedPort
+        ? `动态端口 127.0.0.1:${auth.hdcDetectedPort}`
+        : "动态获取本机无线调试端口";
+    const hdcStatusStr = auth?.hdcTarget
+      ? `${C.cyan}${auth.hdcTarget}${C.reset}`
+      : auth?.hdcDetectedPort
+        ? `${C.amber}未连接 (探测到系统端口 ${auth.hdcDetectedPort})${C.reset}`
+        : `${C.amber}未连接 (请开启无线调试)${C.reset}`;
+
+    const primaryAction = !auth?.signingToolsReady
+      ? `  ${badge("Enter / I", "info")} 一键自动安装缺失的签名工具链（HarmonyBrew + ohos-sdk-toolchains + devecocli）`
+      : !auth.loggedIn
+        ? `  ${badge("Enter", "info")} 立即登录华为开发者账号 (devecocli auth login)`
+        : !auth.hdcTarget
+          ? `  ${badge("Enter / T", "info")} 输入并连接本机 HDC 无线调试端口（动态获取或手动指定）`
+          : this.state.authReturnTarget !== "dashboard"
+            ? `  ${badge("Enter / C", "ok")} 全部就绪，立即继续自动签装显示容器 HAP`
+            : `  ${badge("Enter", "info")} 重新登录华为开发者账号 (devecocli auth login)`;
 
     const lines = [
-      `${C.amber}${C.bold}为什么需要登录华为开发者账号？${C.reset}`,
+      `${C.amber}${C.bold}为什么需要登录华为开发者账号并连接本机 HDC？${C.reset}`,
       "",
       `${C.text}HarmonyOS PC 要求本地安装的显示容器 HAP (${C.cyan}com.aptohos.display${C.text}) 必须使用`,
-      `与当前设备 UDID 绑定的个人调试证书签名。登录华为账号后，${C.cyan}apt-ohos${C.text} 的 Rust 签名引擎将：`,
+      `与当前设备 UDID 绑定的个人调试证书签名。就绪后，${C.cyan}apt-ohos${C.text} 的 Rust 签名引擎将：`,
       "",
-      `  ${C.emerald}1.${C.reset} 自动识别当前设备 (${auth?.hdcTarget || "127.0.0.1:40665"}) 并向 AppGallery Connect 申请调试证书与 Profile`,
-      `  ${C.emerald}2.${C.reset} 自动解密本地签名凭据并对 GitHub 发布的未签名 HAP 执行 ${C.cyan}hap-sign-tool${C.reset} 签名`,
+      `  ${C.emerald}1.${C.reset} 动态识别当前设备 (${deviceDesc}) 并向 AppGallery Connect 申请调试证书与 Profile`,
+      `  ${C.emerald}2.${C.reset} 自动解密本地签名凭据并对未签名 HAP 执行 ${C.cyan}hap-sign-tool${C.reset} 签名`,
       `  ${C.emerald}3.${C.reset} 自动调用 ${C.cyan}hdc install -r${C.reset} 将已签名的显示容器安装到本机`,
       "",
       `${C.border}${"─".repeat(w - 6)}${C.reset}`,
@@ -1427,20 +1539,32 @@ class FullscreenTui {
         auth?.loggedIn
           ? `${C.emerald}${C.bold}✓ 已登录 (${auth.user})${C.reset}`
           : `${C.coral}${C.bold}✗ 未登录${C.reset}`
-      }    ${C.subtext}本机 HDC:${C.reset} ${auth?.hdcTarget ? `${C.cyan}${auth.hdcTarget}${C.reset}` : `${C.amber}未连接${C.reset}`}`,
+      }    ${C.subtext}本机 HDC:${C.reset} ${hdcStatusStr}`,
+    ];
+
+    if (this.state.editingHdc) {
+      lines.push("");
+      lines.push(
+        `${C.cyan}${C.bold}▶ 输入本机 HDC 地址:${C.reset} ${C.amber}${this.state.hdcInput}▌${C.reset}  ${C.dim}(支持 IP:端口 或 仅端口号，Enter 连接 · Esc 取消)${C.reset}`
+      );
+      lines.push(
+        `  ${C.dim}提示: 在「设置 → 系统 → 开发者选项 → 无线调试」查看本机当前动态端口号${C.reset}`
+      );
+    }
+
+    lines.push(
       "",
       `${C.amber}${this.state.authNotice}${C.reset}`,
       "",
-      !auth?.signingToolsReady
-        ? `  ${badge("Enter / I", "info")} 一键自动安装缺失的签名工具链（HarmonyBrew + ohos-sdk-toolchains + devecocli）`
-        : `  ${badge("Enter", "info")} 立即登录华为开发者账号 (devecocli auth login)`,
-      `  ${badge("  R  ", "ok")} 重新检测工具链与登录状态`,
+      primaryAction,
+      `  ${badge("  T  ", "info")} 手动输入 / 切换本机 HDC 无线调试端口 (IP:端口 或 仅端口号)`,
+      `  ${badge("  R  ", "ok")} 重新探测工具链、账号与动态 HDC 端口`,
       this.state.authReturnTarget !== "dashboard"
         ? `  ${badge("  S  ", "warn")} 跳过 HAP 签装（仅安装/更新核心环境，无需 HarmonyBrew/devecocli）`
-        : `  ${badge(" Esc ", "warn")} 返回控制台`,
-    ];
+        : `  ${badge(" Esc ", "warn")} 返回控制台`
+    );
 
-    const card = box("华为开发者账号授权与自动签名引导", lines, w, {
+    const card = box("华为开发者账号授权与本机 HDC 调试引导", lines, w, {
       borderColor: C.amber,
       titleColor: C.amber,
     });
@@ -1607,7 +1731,13 @@ class FullscreenTui {
         `${C.subtext}X11 桌面:${C.reset} ${guiStr}`,
         `${C.subtext}显示容器:${C.reset} ${hapStr}`,
         `${C.subtext}华为账号:${C.reset} ${hwStr}`,
-        `${C.subtext}本机 HDC:${C.reset} ${st.hdcTarget ? `${C.cyan}${st.hdcTarget}${C.reset}` : `${C.amber}未连接${C.reset}`}`,
+        `${C.subtext}本机 HDC:${C.reset} ${
+          st.hdcTarget
+            ? `${C.cyan}${st.hdcTarget}${C.reset}`
+            : st.hdcDetectedPort
+              ? `${C.amber}未连接 (动态端口 ${st.hdcDetectedPort})${C.reset}`
+              : `${C.amber}未连接${C.reset}`
+        }`,
       ],
       rightW,
       { borderColor: C.border, titleColor: C.cyan }
@@ -1654,7 +1784,13 @@ class FullscreenTui {
           `${C.subtext}GUI 服务:${C.reset} ${st.guiServiceActive ? `${C.emerald}● 运行中${C.reset}` : `${C.subtext}○ 未运行${C.reset}`}`,
         `${C.subtext}显示容器 HAP:${C.reset} ${st.hapInstalled ? `${C.emerald}✓ com.aptohos.display${C.reset}` : `${C.amber}○ 未安装${C.reset}`}    ` +
           `${C.subtext}华为账号:${C.reset} ${st.huaweiLoggedIn ? `${C.emerald}✓ ${st.huaweiUser}${C.reset}` : `${C.amber}○ 未登录${C.reset}`}    ` +
-          `${C.subtext}HDC:${C.reset} ${st.hdcTarget ? `${C.cyan}${st.hdcTarget}${C.reset}` : `${C.coral}未连接${C.reset}`}`,
+          `${C.subtext}HDC:${C.reset} ${
+            st.hdcTarget
+              ? `${C.cyan}${st.hdcTarget}${C.reset}`
+              : st.hdcDetectedPort
+                ? `${C.amber}未连接 (端口 ${st.hdcDetectedPort})${C.reset}`
+                : `${C.coral}未连接${C.reset}`
+          }`,
       ],
       w,
       { borderColor: C.border }
@@ -1747,6 +1883,7 @@ async function main(): Promise<void> {
     if (argv[i] === "--root" && argv[i + 1]) root = argv[++i];
     else if (argv[i] === "--dist-dir" && argv[i + 1]) distDir = argv[++i];
     else if (argv[i] === "--release-base" && argv[i + 1]) releaseBase = argv[++i];
+    else if (argv[i] === "--hdc-target" && argv[i + 1]) process.env.APT_OHOS_HDC_TARGET = argv[++i];
   }
 
   const app = new FullscreenTui({ root, distDir, releaseBase, forceWizard });

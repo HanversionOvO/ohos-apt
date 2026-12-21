@@ -2,8 +2,8 @@
 //! GUI package installation, service control, repair, and uninstallation.
 
 use crate::hap::{
-    check_auth_status, ensure_hdc_target, find_host_tool, home_dir, host_path_env,
-    is_hap_installed, sign_and_install_hap, uninstall_hap,
+    check_auth_status, detect_system_hdc_port, ensure_hdc_target, find_host_tool, home_dir,
+    host_path_env, is_hap_installed_on_target, sign_and_install_hap, uninstall_hap,
 };
 use crate::json::{json_opt_str, json_str, EventEmitter};
 use std::env;
@@ -1244,15 +1244,19 @@ pub fn print_status_json(root: &Path) {
     let virgl_sock = root.join("tmp/.virgl_test").exists();
     let x11_sock = root.join("tmp/.X11-unix/X1").exists();
     let auth = check_auth_status();
+    let hdc_detected_port = detect_system_hdc_port().map(|p| p.to_string());
     let hdc_target = ensure_hdc_target().ok();
-    let hap_installed = if hdc_target.is_some() { is_hap_installed() } else { false };
+    let hap_installed = hdc_target
+        .as_deref()
+        .map(is_hap_installed_on_target)
+        .unwrap_or(false);
     let has_brew = find_host_tool("brew").is_some();
     let has_hdc = find_host_tool("hdc").is_some();
     let has_sign = find_host_tool("hap-sign-tool").is_some();
     let signing_ready = auth.has_devecocli && has_hdc && has_sign;
 
     println!(
-        "{{\"installed\":{},\"root\":{},\"ubuntuVersion\":{},\"packageCount\":{},\"diskUsageMb\":{},\"mirror\":{},\"envConfigured\":{},\"guiPackagesInstalled\":{},\"gpuBridgeInstalled\":{},\"gpuServiceActive\":{},\"guiServiceActive\":{},\"virglSocketReady\":{},\"x11SocketReady\":{},\"hapInstalled\":{},\"hasBrew\":{},\"hasDevecocli\":{},\"hasHdc\":{},\"hasHapSignTool\":{},\"signingToolsReady\":{},\"huaweiLoggedIn\":{},\"huaweiUser\":{},\"hdcTarget\":{},\"optWritable\":{}}}",
+        "{{\"installed\":{},\"root\":{},\"ubuntuVersion\":{},\"packageCount\":{},\"diskUsageMb\":{},\"mirror\":{},\"envConfigured\":{},\"guiPackagesInstalled\":{},\"gpuBridgeInstalled\":{},\"gpuServiceActive\":{},\"guiServiceActive\":{},\"virglSocketReady\":{},\"x11SocketReady\":{},\"hapInstalled\":{},\"hasBrew\":{},\"hasDevecocli\":{},\"hasHdc\":{},\"hasHapSignTool\":{},\"signingToolsReady\":{},\"huaweiLoggedIn\":{},\"huaweiUser\":{},\"hdcTarget\":{},\"hdcDetectedPort\":{},\"optWritable\":{}}}",
         installed,
         json_str(&root.to_string_lossy()),
         json_opt_str(&ubuntu_ver),
@@ -1275,6 +1279,7 @@ pub fn print_status_json(root: &Path) {
         auth.logged_in,
         json_opt_str(&auth.user),
         json_opt_str(&hdc_target),
+        json_opt_str(&hdc_detected_port),
         opt_writable(),
     );
 }

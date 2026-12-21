@@ -11,8 +11,8 @@ use deploy::{
     DEFAULT_ROOT,
 };
 use hap::{
-    home_dir, print_auth_json, print_decrypt_test, setup_signing_tools, sign_and_install_hap,
-    uninstall_hap,
+    connect_hdc_target, home_dir, print_auth_json, print_decrypt_test, setup_signing_tools,
+    sign_and_install_hap, uninstall_hap,
 };
 use json::EventEmitter;
 use update::{print_check_update_json, self_update, UpdateConfig};
@@ -64,25 +64,39 @@ fn usage() {
                    [--cache-dir <dir>] [--bin-dir <dir>] [--with-gui] [--skip-hap] [--force-hap-sign] [--json]\n\
            gui-install [--root <dir>] [--hap <path>] [--dist-dir <dir>] [--release-base <url>]\n\
                        [--cache-dir <dir>] [--skip-hap] [--force-hap-sign] [--json]\n\
-           hap-sign-install --hap <unsigned.hap> [--force-sign] [--json]\n\
-           hap-uninstall [--json]\n\
+           hap-sign-install --hap <unsigned.hap> [--force-sign] [--hdc-target <ip:port|port>] [--json]\n\
+           hap-uninstall [--hdc-target <ip:port|port>] [--json]\n\
+           hdc-connect [<ip:port|port|auto>] [--addr <ip:port|port>] [--json]\n\
            setup-signing-tools [--json]\n\
            set-mirror --mirror <url> [--root <dir>]\n\
            configure-env [--root <dir>] [--bin-dir <dir>] [--json]\n\
            service <start|stop|restart> <gpu|gui|all> [--root <dir>] [--json]\n\
            repair [--root <dir>] [--bin-dir <dir>] [--json]\n\
-           uninstall [--root <dir>] [--remove-hap] [--json]\n\
-           check-update [--root <dir>] [--bin-dir <dir>] [--dist-dir <dir>]\n\
+           uninstall [--root <dir>] [--remove-hap] [--hdc-target <ip:port|port>] [--json]\n\
+           check-update [--root <dir>] [--bin-dir <dir>] [--dist-dir <dir>] [--hdc-target <ip:port|port>]\n\
            self-update [--root <dir>] [--bin-dir <dir>] [--cache-dir <dir>] [--dist-dir <dir>]\n\
-                       [--release-base <url>] [--force] [--skip-hap] [--only-hap] [--force-hap-sign] [--json]\n\
+                       [--release-base <url>] [--hdc-target <ip:port|port>] [--force] [--skip-hap] [--only-hap] [--force-hap-sign] [--json]\n\
            patch-dpkg <dpkg-src-dir>\n\
            verify-glibc <glibc-out-dir>\n\
-           test-decrypt <build-profile.json5>"
+           test-decrypt <build-profile.json5>\n\n\
+         Global options:\n\
+           --hdc-target <ip:port|port>   Override dynamic HDC discovery (or set APT_OHOS_HDC_TARGET)"
     );
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
+    let mut arg_i = 0;
+    while arg_i < raw_args.len() {
+        if raw_args[arg_i] == "--hdc-target" && arg_i + 1 < raw_args.len() {
+            env::set_var("APT_OHOS_HDC_TARGET", &raw_args[arg_i + 1]);
+            arg_i += 2;
+        } else {
+            args.push(raw_args[arg_i].clone());
+            arg_i += 1;
+        }
+    }
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         usage();
         process::exit(if args.is_empty() { 2 } else { 0 });
@@ -195,6 +209,30 @@ fn main() {
             }
         }
         "hap-uninstall" => uninstall_hap(&emitter).map(|_| emitter.done(true, "HAP 已卸载")),
+        "hdc-connect" => {
+            let mut addr = String::from("auto");
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--addr" if i + 1 < rest.len() => {
+                        addr = rest[i + 1].clone();
+                        i += 2;
+                    }
+                    "--json" => {
+                        i += 1;
+                    }
+                    s if !s.starts_with('-') && addr == "auto" => {
+                        addr = s.to_string();
+                        i += 1;
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+            connect_hdc_target(&addr, &emitter)
+                .map(|target| emitter.done(true, &format!("已连接 HarmonyOS 设备: {}", target)))
+        }
         "setup-signing-tools" => setup_signing_tools(&emitter),
         "set-mirror" => {
             let mut root = default_root();

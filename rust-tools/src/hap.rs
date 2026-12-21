@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const BUNDLE_NAME: &str = "com.aptohos.display";
-pub const DEFAULT_HDC_ADDR: &str = "127.0.0.1:40665";
 const HARMONYBREW_INSTALL_URL: &str = "https://harmonybrew.atomgit.com/install.sh";
+const HDC_CACHE_FILENAME: &str = ".apt-ohos-hdc-target";
 
 pub struct AuthStatus {
     pub has_devecocli: bool,
@@ -338,10 +338,165 @@ pub fn check_auth_status() -> AuthStatus {
     }
 }
 
+pub fn normalize_hdc_addr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        let port = trimmed.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        return Some(format!("127.0.0.1:{}", port));
+    }
+    if let Some(rest) = trimmed.strip_prefix(':') {
+        let port = rest.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        return Some(format!("127.0.0.1:{}", port));
+    }
+    Some(trimmed.to_string())
+}
+
+fn hdc_cache_path() -> PathBuf {
+    home_dir().join(HDC_CACHE_FILENAME)
+}
+
+pub fn read_cached_hdc_target() -> Option<String> {
+    let text = fs::read_to_string(hdc_cache_path()).ok()?;
+    normalize_hdc_addr(&text)
+}
+
+pub fn write_cached_hdc_target(target: &str) {
+    if target.contains(':') {
+        let _ = fs::write(hdc_cache_path(), format!("{}\n", target.trim()));
+    }
+}
+
+/// Query HarmonyOS dynamic wireless/TCP debugging port via native `param get persist.hdc.port`.
+pub fn detect_system_hdc_port() -> Option<u16> {
+    let param = find_host_tool("param").unwrap_or_else(|| PathBuf::from("param"));
+    let out = Command::new(param)
+        .args(["get", "persist.hdc.port"])
+        .env("PATH", host_path_env())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let trimmed = raw.trim();
+    let port = trimmed.parse::<u16>().ok()?;
+    if port > 0 {
+        Some(port)
+    } else {
+        None
+    }
+}
+
+fn detect_local_ipv4_addrs() -> Vec<String> {
+    let mut lan: Vec<String> = Vec::new();
+    let mut other: Vec<String> = Vec::new();
+
+    let mut collect_ip = |ip: &str| {
+        let clean = ip.trim();
+        let parts: Vec<&str> = clean.split('.').collect();
+        if parts.len() != 4 || !parts.iter().all(|p| p.parse::<u8>().is_ok()) {
+            return;
+        }
+        if clean.starts_with("127.")
+            || clean.starts_with("0.")
+            || clean.starts_with("169.254.")
+            || clean.starts_with("198.18.")
+            || clean.starts_with("198.19.")
+        {
+            return;
+        }
+        let s = clean.to_string();
+        if clean.starts_with("192.168.") || clean.starts_with("10.") {
+            if !lan.contains(&s) {
+                lan.push(s);
+            }
+        } else if !other.contains(&s) && !lan.contains(&s) {
+            other.push(s);
+        }
+    };
+
+    if let Some(ifconfig) = find_host_tool("ifconfig") {
+        if let Ok(out) = Command::new(ifconfig)
+            .env("PATH", host_path_env())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(pos) = line.find("inet addr:") {
+                    let rest = &line[pos + "inet addr:".len()..];
+                    let ip = rest.split_whitespace().next().unwrap_or("");
+                    collect_ip(ip);
+                } else if let Some(pos) = line.find("inet ") {
+                    let rest = &line[pos + "inet ".len()..];
+                    let token = rest.split_whitespace().next().unwrap_or("");
+                    let ip = token.split('/').next().unwrap_or("");
+                    collect_ip(ip);
+                }
+            }
+        }
+    }
+
+    lan.extend(other);
+    lan.truncate(2);
+    lan
+}
+
 pub fn list_hdc_targets() -> Vec<String> {
     let Some(hdc) = find_host_tool("hdc") else {
         return Vec::new();
     };
+    if let Ok(out) = Command::new(&hdc)
+        .args(["list", "targets", "-v"])
+        .env("PATH", host_path_env())
+        .output()
+    {
+        let mut connected: Vec<String> = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("[Empty]") || trimmed.starts_with("[Fail]") {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split_whitespace().collect();
+            if cols.is_empty() {
+                continue;
+            }
+            let key = cols[0];
+            if key == "[Empty]" || key.starts_with("[Fail]") {
+                continue;
+            }
+            if cols.len() >= 3 {
+                let state = cols[2];
+                if state.eq_ignore_ascii_case("Offline")
+                    || state.eq_ignore_ascii_case("Unauthorized")
+                    || state.eq_ignore_ascii_case("Unknown")
+                {
+                    continue;
+                }
+            }
+            if !connected.iter().any(|x| x == key) {
+                connected.push(key.to_string());
+            }
+        }
+        if !connected.is_empty() {
+            // Prefer local loopback targets when multiple devices are connected
+            connected.sort_by_key(|k| if k.starts_with("127.0.0.1:") { 0 } else { 1 });
+            return connected;
+        }
+    }
+
     let Ok(out) = Command::new(&hdc)
         .args(["list", "targets"])
         .env("PATH", host_path_env())
@@ -349,45 +504,151 @@ pub fn list_hdc_targets() -> Vec<String> {
     else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&out.stdout)
+    let mut targets: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty() && l != "[Empty]" && !l.starts_with("[Fail]"))
-        .collect()
+        .filter(|l| !l.is_empty() && !l.starts_with("[Empty]") && !l.starts_with("[Fail]"))
+        .collect();
+    targets.sort_by_key(|k| if k.starts_with("127.0.0.1:") { 0 } else { 1 });
+    targets
+}
+
+fn try_hdc_tconn(hdc: &Path, addr: &str) -> Result<String, String> {
+    let out = Command::new(hdc)
+        .args(["tconn", addr])
+        .env("PATH", host_path_env())
+        .output()
+        .map_err(|e| format!("执行 hdc tconn {} 失败: {}", addr, e))?;
+
+    let combined = format!(
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let msg = combined.trim().to_string();
+
+    let targets = list_hdc_targets();
+    if targets.iter().any(|t| t == addr) {
+        write_cached_hdc_target(addr);
+        return Ok(addr.to_string());
+    }
+    if (msg.contains("Connect OK") || msg.contains("already connected")) && !targets.is_empty() {
+        let chosen = targets[0].clone();
+        write_cached_hdc_target(&chosen);
+        return Ok(chosen);
+    }
+
+    Err(if msg.is_empty() {
+        format!("hdc tconn {} 连接失败", addr)
+    } else {
+        format!("hdc tconn {}: {}", addr, msg)
+    })
+}
+
+pub fn connect_hdc_target(raw_addr: &str, emitter: &EventEmitter) -> Result<String, String> {
+    let trimmed = raw_addr.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        let target = ensure_hdc_target()?;
+        emitter.log(&format!("已自动发现并连接 HarmonyOS 设备: {}", target));
+        return Ok(target);
+    }
+
+    let addr = normalize_hdc_addr(trimmed)
+        .ok_or_else(|| format!("无效的 HDC 地址或端口号: {}（示例: 127.0.0.1:39599 或 39599）", trimmed))?;
+    let hdc = find_host_tool("hdc")
+        .ok_or_else(|| "未找到 hdc 工具，请先安装签名工具链（apt-ohos setup-signing-tools）。".to_string())?;
+
+    let existing = list_hdc_targets();
+    if existing.iter().any(|t| t == &addr) {
+        write_cached_hdc_target(&addr);
+        emitter.log(&format!("HarmonyOS 设备已处于连接状态: {}", addr));
+        return Ok(addr);
+    }
+
+    emitter.log(&format!("正在连接 HarmonyOS 设备: {} ...", addr));
+    match try_hdc_tconn(&hdc, &addr) {
+        Ok(target) => {
+            emitter.log(&format!("✓ 已成功连接 HarmonyOS 设备: {}", target));
+            Ok(target)
+        }
+        Err(e) => Err(format!(
+            "连接 {} 失败（{}）。请确认已在「设置 → 系统 → 开发者选项 → 无线调试」中开启无线调试、核对当前动态端口号，并在弹出的调试授权框中点击允许。",
+            addr, e
+        )),
+    }
 }
 
 pub fn ensure_hdc_target() -> Result<String, String> {
     let hdc = find_host_tool("hdc").ok_or_else(|| "未找到 hdc 工具，请确认鸿蒙工具链已安装".to_string())?;
+
+    // 1. Explicit override via CLI (--hdc-target) or APT_OHOS_HDC_TARGET env var
+    if let Ok(raw_override) = env::var("APT_OHOS_HDC_TARGET") {
+        if let Some(override_addr) = normalize_hdc_addr(&raw_override) {
+            let existing = list_hdc_targets();
+            if existing.iter().any(|t| t == &override_addr) {
+                write_cached_hdc_target(&override_addr);
+                return Ok(override_addr);
+            }
+            return try_hdc_tconn(&hdc, &override_addr).map_err(|e| {
+                format!(
+                    "无法连接到指定的 HDC 地址 {}（{}）。请确认无线调试已开启、端口无误且本机已完成授权。",
+                    override_addr, e
+                )
+            });
+        }
+    }
+
+    // 2. Already connected target (USB / DevEco / previously connected wireless debugging)
     let targets = list_hdc_targets();
     if let Some(first) = targets.into_iter().next() {
+        write_cached_hdc_target(&first);
         return Ok(first);
     }
 
-    let addr = env::var("APT_OHOS_HDC_TARGET").unwrap_or_else(|_| DEFAULT_HDC_ADDR.to_string());
-    let _ = Command::new(&hdc)
-        .args(["tconn", &addr])
-        .env("PATH", host_path_env())
-        .output();
+    // 3. Dynamic discovery: native HarmonyOS `param get persist.hdc.port` + cached last working target
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_cand = |c: String| {
+        if !c.is_empty() && !candidates.contains(&c) {
+            candidates.push(c);
+        }
+    };
 
-    let targets = list_hdc_targets();
-    if let Some(first) = targets.into_iter().next() {
-        return Ok(first);
+    let detected_port = detect_system_hdc_port();
+    if let Some(port) = detected_port {
+        push_cand(format!("127.0.0.1:{}", port));
+        if let Some(lan_ip) = detect_local_ipv4_addrs().into_iter().next() {
+            push_cand(format!("{}:{}", lan_ip, port));
+        }
     }
-    Err(format!(
-        "未检测到已连接的 HarmonyOS 设备（已尝试 hdc tconn {}）。请确认已开启开发者模式及无线/本地调试。",
-        addr
-    ))
+    if let Some(cached) = read_cached_hdc_target() {
+        push_cand(cached);
+    }
+
+    for cand in &candidates {
+        if let Ok(target) = try_hdc_tconn(&hdc, cand) {
+            return Ok(target);
+        }
+    }
+
+    if candidates.is_empty() {
+        Err(
+            "未检测到已连接的 HarmonyOS 设备，且系统未返回动态调试端口 (persist.hdc.port 为空)。请在「设置 → 系统 → 开发者选项 → 无线调试」开启无线调试，然后通过 `apt-ohos hdc-connect <IP:端口>` 或 `--hdc-target <IP:端口>` 指定本机调试地址。"
+                .to_string(),
+        )
+    } else {
+        Err(format!(
+            "未检测到已连接的 HarmonyOS 设备（已动态探测并尝试: {}）。请确认「设置 → 系统 → 开发者选项 → 无线调试」已开启且允许调试授权，或运行 `apt-ohos hdc-connect <IP:端口>` 手动连接。",
+            candidates.join(", ")
+        ))
+    }
 }
 
-pub fn is_hap_installed() -> bool {
+pub fn is_hap_installed_on_target(target: &str) -> bool {
     let Some(hdc) = find_host_tool("hdc") else {
         return false;
     };
-    let Ok(target) = ensure_hdc_target() else {
-        return false;
-    };
     let Ok(out) = Command::new(&hdc)
-        .args(["-t", &target, "shell", "bm dump -a"])
+        .args(["-t", target, "shell", "bm dump -a"])
         .env("PATH", host_path_env())
         .output()
     else {
@@ -397,11 +658,18 @@ pub fn is_hap_installed() -> bool {
     stdout.lines().any(|l| l.trim() == BUNDLE_NAME)
 }
 
-pub fn query_installed_hap_version() -> Option<(String, u64)> {
+#[allow(dead_code)]
+pub fn is_hap_installed() -> bool {
+    let Ok(target) = ensure_hdc_target() else {
+        return false;
+    };
+    is_hap_installed_on_target(&target)
+}
+
+pub fn query_installed_hap_version_on_target(target: &str) -> Option<(String, u64)> {
     let hdc = find_host_tool("hdc")?;
-    let target = ensure_hdc_target().ok()?;
     let out = Command::new(&hdc)
-        .args(["-t", &target, "shell", &format!("bm dump -n {}", BUNDLE_NAME)])
+        .args(["-t", target, "shell", &format!("bm dump -n {}", BUNDLE_NAME)])
         .env("PATH", host_path_env())
         .output()
         .ok()?;
@@ -449,6 +717,12 @@ pub fn query_installed_hap_version() -> Option<(String, u64)> {
         },
         best_code,
     ))
+}
+
+#[allow(dead_code)]
+pub fn query_installed_hap_version() -> Option<(String, u64)> {
+    let target = ensure_hdc_target().ok()?;
+    query_installed_hap_version_on_target(&target)
 }
 
 pub fn uninstall_hap(emitter: &EventEmitter) -> Result<(), String> {
@@ -766,14 +1040,18 @@ pub fn sign_and_install_hap(
 
 pub fn print_auth_json() {
     let auth = check_auth_status();
+    let detected_port = detect_system_hdc_port().map(|p| p.to_string());
     let target = ensure_hdc_target().ok();
-    let hap = is_hap_installed();
+    let hap = target
+        .as_deref()
+        .map(is_hap_installed_on_target)
+        .unwrap_or(false);
     let has_brew = find_host_tool("brew").is_some();
     let has_hdc = find_host_tool("hdc").is_some();
     let has_sign = find_host_tool("hap-sign-tool").is_some();
     let ready = auth.has_devecocli && has_hdc && has_sign;
     println!(
-        "{{\"hasBrew\":{},\"hasDevecocli\":{},\"hasHdc\":{},\"hasHapSignTool\":{},\"signingToolsReady\":{},\"loggedIn\":{},\"user\":{},\"hdcTarget\":{},\"hapInstalled\":{}}}",
+        "{{\"hasBrew\":{},\"hasDevecocli\":{},\"hasHdc\":{},\"hasHapSignTool\":{},\"signingToolsReady\":{},\"loggedIn\":{},\"user\":{},\"hdcTarget\":{},\"hdcDetectedPort\":{},\"hapInstalled\":{}}}",
         has_brew,
         auth.has_devecocli,
         has_hdc,
@@ -782,6 +1060,7 @@ pub fn print_auth_json() {
         auth.logged_in,
         json_opt_str(&auth.user),
         json_opt_str(&target),
+        json_opt_str(&detected_port),
         hap,
     );
 }
