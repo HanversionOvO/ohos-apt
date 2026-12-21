@@ -414,6 +414,11 @@ pub fn write_env_sh(root: &Path) -> Result<(), String> {
     let brew_prefix = env::var("HOMEBREW_PREFIX")
         .unwrap_or_else(|_| format!("{}/.harmonybrew", home_dir().display()));
     let r = root.display();
+    let terminfo_dirs = if Path::new(&brew_prefix).join("share/terminfo").is_dir() {
+        format!("{r}/usr/share/terminfo:{brew_prefix}/share/terminfo")
+    } else {
+        format!("{r}/usr/share/terminfo")
+    };
     let content = format!(
         r#"# Source this file to activate the apt-ohos Ubuntu 24.04 arm64 environment:
 #   source {r}/env.sh
@@ -435,7 +440,7 @@ export NODE_EXTRA_CA_CERTS="{r}/etc/ssl/certs/ca-certificates.crt"
 if [ -z "${{LANG:-}}" ] || ! "{r}/usr/bin/locale" -a 2>/dev/null | grep -iq "^${{LANG%%.*}}\.utf8$"; then
     export LANG="C.UTF-8"
 fi
-export TERMINFO_DIRS="{r}/usr/share/terminfo:{brew_prefix}/share/terminfo"
+export TERMINFO_DIRS="{terminfo_dirs}"
 # Default X11 display (started via `systemctl start apt-ohos-gui`) & native HiDPI env
 export DISPLAY="${{DISPLAY:-:1}}"
 case "${{XDG_CONFIG_HOME:-}}" in
@@ -1241,9 +1246,13 @@ pub fn print_status_json(root: &Path) {
     let auth = check_auth_status();
     let hdc_target = ensure_hdc_target().ok();
     let hap_installed = if hdc_target.is_some() { is_hap_installed() } else { false };
+    let has_brew = find_host_tool("brew").is_some();
+    let has_hdc = find_host_tool("hdc").is_some();
+    let has_sign = find_host_tool("hap-sign-tool").is_some();
+    let signing_ready = auth.has_devecocli && has_hdc && has_sign;
 
     println!(
-        "{{\"installed\":{},\"root\":{},\"ubuntuVersion\":{},\"packageCount\":{},\"diskUsageMb\":{},\"mirror\":{},\"envConfigured\":{},\"guiPackagesInstalled\":{},\"gpuBridgeInstalled\":{},\"gpuServiceActive\":{},\"guiServiceActive\":{},\"virglSocketReady\":{},\"x11SocketReady\":{},\"hapInstalled\":{},\"hasDevecocli\":{},\"huaweiLoggedIn\":{},\"huaweiUser\":{},\"hdcTarget\":{},\"hasHapSignTool\":{},\"optWritable\":{}}}",
+        "{{\"installed\":{},\"root\":{},\"ubuntuVersion\":{},\"packageCount\":{},\"diskUsageMb\":{},\"mirror\":{},\"envConfigured\":{},\"guiPackagesInstalled\":{},\"gpuBridgeInstalled\":{},\"gpuServiceActive\":{},\"guiServiceActive\":{},\"virglSocketReady\":{},\"x11SocketReady\":{},\"hapInstalled\":{},\"hasBrew\":{},\"hasDevecocli\":{},\"hasHdc\":{},\"hasHapSignTool\":{},\"signingToolsReady\":{},\"huaweiLoggedIn\":{},\"huaweiUser\":{},\"hdcTarget\":{},\"optWritable\":{}}}",
         installed,
         json_str(&root.to_string_lossy()),
         json_opt_str(&ubuntu_ver),
@@ -1258,11 +1267,14 @@ pub fn print_status_json(root: &Path) {
         virgl_sock,
         x11_sock,
         hap_installed,
+        has_brew,
         auth.has_devecocli,
+        has_hdc,
+        has_sign,
+        signing_ready,
         auth.logged_in,
         json_opt_str(&auth.user),
         json_opt_str(&hdc_target),
-        find_host_tool("hap-sign-tool").is_some(),
         opt_writable(),
     );
 }

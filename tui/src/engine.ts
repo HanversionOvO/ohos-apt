@@ -18,21 +18,27 @@ export interface SystemStatus {
   virglSocketReady: boolean;
   x11SocketReady: boolean;
   hapInstalled: boolean;
+  hasBrew: boolean;
   hasDevecocli: boolean;
+  hasHdc: boolean;
+  hasHapSignTool: boolean;
+  signingToolsReady: boolean;
   huaweiLoggedIn: boolean;
   huaweiUser: string | null;
   hdcTarget: string | null;
-  hasHapSignTool: boolean;
   optWritable: boolean;
 }
 
 export interface AuthStatus {
+  hasBrew: boolean;
   hasDevecocli: boolean;
+  hasHdc: boolean;
+  hasHapSignTool: boolean;
+  signingToolsReady: boolean;
   loggedIn: boolean;
   user: string | null;
   hdcTarget: string | null;
   hapInstalled: boolean;
-  hasHapSignTool: boolean;
 }
 
 export interface UpdateInfo {
@@ -90,6 +96,10 @@ export function defaultRoot(): string {
 }
 
 export function defaultBinDir(): string {
+  const execDir = dirname(process.execPath);
+  if (execDir.endsWith("/bin") && !execDir.includes("/tui/dist") && existsSync(execDir)) {
+    return execDir;
+  }
   const hb = join(homeDir(), ".harmonybrew", "bin");
   if (existsSync(hb)) return hb;
   return join(homeDir(), ".local", "bin");
@@ -130,11 +140,50 @@ export function findCoreBinary(root = defaultRoot()): string | null {
 
 export function hostEnv(extra?: Record<string, string>): Record<string, string> {
   const h = homeDir();
-  const basePath = `${h}/.harmonybrew/bin:${h}/.local/bin:/usr/local/bin:/data/app/bin:/data/service/hnp/bin:/usr/bin:/vendor/bin`;
-  const cur = process.env.PATH || "";
+  const root = defaultRoot().replace(/\/+$/, "");
+  const parts: string[] = [];
+  for (const v of ["COMMAND_LINE_TOOL_PATH", "DEVECO_SDK_HOME", "OHOS_SDK_HOME"]) {
+    const val = process.env[v];
+    if (val) {
+      parts.push(
+        `${val}/bin`,
+        `${val}/node/bin`,
+        `${val}/toolchains`,
+        `${val}/toolchains/lib`,
+        `${val}/sdk/default/openharmony/toolchains`,
+        `${val}/sdk/default/openharmony/toolchains/lib`
+      );
+    }
+  }
+  parts.push(
+    `${h}/.harmonybrew/bin`,
+    `${h}/.harmonybrew/opt/ohos-sdk-toolchains`,
+    `${h}/.harmonybrew/opt/ohos-sdk-toolchains/lib`,
+    `${h}/.local/bin`,
+    `${h}/npm/bin`,
+    `${h}/.npm-global/bin`,
+    `${h}/command-line-tools/bin`,
+    `${h}/command-line-tools/node/bin`,
+    `${h}/command-line-tools/sdk/default/openharmony/toolchains`,
+    `${h}/command-line-tools/sdk/default/openharmony/toolchains/lib`,
+    "/usr/local/bin",
+    "/data/app/bin",
+    "/data/service/hnp/bin",
+    "/data/service/hnp/hmos-clt.org/hmos-clt_1.0.0/node/bin",
+    "/data/service/hnp/hmos-clt.org/hmos-clt_1.0.0/sdk/default/openharmony/toolchains",
+    "/data/service/hnp/hmos-clt.org/hmos-clt_1.0.0/sdk/default/openharmony/toolchains/lib",
+    "/usr/bin",
+    "/bin",
+    "/system/bin",
+    "/vendor/bin"
+  );
+  const cur = (process.env.PATH || "")
+    .split(":")
+    .filter((d) => d && d !== root && !d.startsWith(`${root}/`) && d !== "/opt/apt-ohos" && !d.startsWith("/opt/apt-ohos/"));
+  const merged = Array.from(new Set([...parts, ...cur])).join(":");
   return {
     ...(process.env as Record<string, string>),
-    PATH: cur ? `${basePath}:${cur}` : basePath,
+    PATH: merged,
     ...(extra ?? {}),
   };
 }
@@ -189,11 +238,14 @@ export async function queryStatus(root = defaultRoot()): Promise<SystemStatus> {
       virglSocketReady: false,
       x11SocketReady: false,
       hapInstalled: false,
+      hasBrew: false,
       hasDevecocli: false,
+      hasHdc: false,
+      hasHapSignTool: false,
+      signingToolsReady: false,
       huaweiLoggedIn: false,
       huaweiUser: null,
       hdcTarget: null,
-      hasHapSignTool: false,
       optWritable: true,
     };
   }
@@ -212,12 +264,15 @@ export async function queryAuth(): Promise<AuthStatus> {
     return JSON.parse(text.trim()) as AuthStatus;
   } catch {
     return {
+      hasBrew: false,
       hasDevecocli: false,
+      hasHdc: false,
+      hasHapSignTool: false,
+      signingToolsReady: false,
       loggedIn: false,
       user: null,
       hdcTarget: null,
       hapInstalled: false,
-      hasHapSignTool: false,
     };
   }
 }

@@ -3,6 +3,7 @@
 //! pure-Rust password decryption, `hap-sign-tool sign-app`, and `hdc install`.
 
 use crate::crypto::decrypt_ohos_password;
+use crate::deploy::run_streamed;
 use crate::json::{extract_json_string, json_opt_str, json_str, EventEmitter};
 use std::env;
 use std::fs;
@@ -11,6 +12,7 @@ use std::process::{Command, Stdio};
 
 pub const BUNDLE_NAME: &str = "com.aptohos.display";
 pub const DEFAULT_HDC_ADDR: &str = "127.0.0.1:40665";
+const HARMONYBREW_INSTALL_URL: &str = "https://harmonybrew.atomgit.com/install.sh";
 
 pub struct AuthStatus {
     pub has_devecocli: bool,
@@ -24,28 +26,87 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/storage/Users/currentUser"))
 }
 
-pub fn find_host_tool(name: &str) -> Option<PathBuf> {
+fn is_apt_ohos_dir(dir: &str) -> bool {
+    let root = env::var("APT_OHOS_ROOT").unwrap_or_else(|_| "/opt/apt-ohos".to_string());
+    let root_trim = root.trim_end_matches('/');
+    dir == root_trim
+        || dir.starts_with(&format!("{}/", root_trim))
+        || dir == "/opt/apt-ohos"
+        || dir.starts_with("/opt/apt-ohos/")
+}
+
+fn host_search_dirs() -> Vec<PathBuf> {
     let home = home_dir();
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(path_var) = env::var("PATH") {
-        for dir in path_var.split(':') {
-            if !dir.is_empty() {
-                candidates.push(PathBuf::from(dir).join(name));
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+
+    // 1. User-configured Huawei Command Line Tools / DevEco SDK env vars (no HarmonyBrew needed)
+    for var in ["COMMAND_LINE_TOOL_PATH", "DEVECO_SDK_HOME", "OHOS_SDK_HOME"] {
+        if let Ok(val) = env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let base = PathBuf::from(trimmed);
+                push(base.join("bin"));
+                push(base.join("node/bin"));
+                push(base.join("toolchains"));
+                push(base.join("toolchains/lib"));
+                push(base.join("sdk/default/openharmony/toolchains"));
+                push(base.join("sdk/default/openharmony/toolchains/lib"));
             }
         }
     }
-    candidates.push(home.join(".harmonybrew/bin").join(name));
-    candidates.push(home.join(".local/bin").join(name));
-    candidates.push(PathBuf::from("/usr/local/bin").join(name));
-    candidates.push(PathBuf::from("/data/app/bin").join(name));
-    candidates.push(PathBuf::from("/data/service/hnp/bin").join(name));
-    candidates.push(
-        PathBuf::from("/data/service/hnp/hmos-clt.org/hmos-clt_1.0.0/sdk/default/openharmony/toolchains/lib")
-            .join(name),
-    );
-    candidates.push(PathBuf::from("/usr/bin").join(name));
 
-    for c in candidates {
+    // 2. HarmonyBrew (if installed) & lightweight ohos-sdk-toolchains bottle
+    push(home.join(".harmonybrew/bin"));
+    push(home.join(".harmonybrew/opt/ohos-sdk-toolchains"));
+    push(home.join(".harmonybrew/opt/ohos-sdk-toolchains/lib"));
+
+    // 3. Standalone user tool prefixes (npm global, ~/.local/bin, ~/command-line-tools)
+    push(home.join(".local/bin"));
+    push(home.join("npm/bin"));
+    push(home.join(".npm-global/bin"));
+    push(home.join("command-line-tools/bin"));
+    push(home.join("command-line-tools/node/bin"));
+    push(home.join("command-line-tools/sdk/default/openharmony/toolchains"));
+    push(home.join("command-line-tools/sdk/default/openharmony/toolchains/lib"));
+
+    // 4. Native HarmonyOS system directories & Huawei Command Line Tools HNP (no HarmonyBrew needed)
+    push(PathBuf::from("/usr/local/bin"));
+    push(PathBuf::from("/data/app/bin"));
+    push(PathBuf::from("/data/service/hnp/bin"));
+    if let Ok(entries) = fs::read_dir("/data/service/hnp/hmos-clt.org") {
+        for entry in entries.flatten() {
+            let base = entry.path();
+            if base.is_dir() {
+                push(base.join("node/bin"));
+                push(base.join("sdk/default/openharmony/toolchains"));
+                push(base.join("sdk/default/openharmony/toolchains/lib"));
+            }
+        }
+    }
+    push(PathBuf::from("/usr/bin"));
+    push(PathBuf::from("/bin"));
+    push(PathBuf::from("/system/bin"));
+    push(PathBuf::from("/vendor/bin"));
+
+    // 5. Existing host PATH entries (excluding /opt/apt-ohos so Linux glibc node never hijacks devecocli)
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in path_var.split(':') {
+            if !dir.is_empty() && !is_apt_ohos_dir(dir) {
+                push(PathBuf::from(dir));
+            }
+        }
+    }
+    dirs
+}
+
+pub fn find_host_tool(name: &str) -> Option<PathBuf> {
+    for dir in host_search_dirs() {
+        let c = dir.join(name);
         if c.is_file() {
             return Some(c);
         }
@@ -54,16 +115,176 @@ pub fn find_host_tool(name: &str) -> Option<PathBuf> {
 }
 
 pub fn host_path_env() -> String {
-    let home = home_dir();
-    let extra = format!(
-        "{}/.harmonybrew/bin:{}/.local/bin:/usr/local/bin:/data/app/bin:/data/service/hnp/bin:/usr/bin:/vendor/bin",
-        home.display(),
-        home.display()
-    );
-    match env::var("PATH") {
-        Ok(cur) if !cur.is_empty() => format!("{}:{}", extra, cur),
-        _ => extra,
+    host_search_dirs()
+        .into_iter()
+        .filter(|d| d.is_dir())
+        .map(|d| d.to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+pub fn signing_tools_ready() -> bool {
+    find_host_tool("devecocli").is_some()
+        && find_host_tool("hdc").is_some()
+        && find_host_tool("hap-sign-tool").is_some()
+}
+
+pub fn setup_signing_tools(emitter: &EventEmitter) -> Result<(), String> {
+    let total = 4;
+    emitter.step(1, total, "check-tools", "检测本机签名与调试工具链", "running");
+    emitter.progress(10, "检测 devecocli / hdc / hap-sign-tool...");
+
+    let need_hdc = find_host_tool("hdc").is_none();
+    let need_sign = find_host_tool("hap-sign-tool").is_none();
+    let need_deveco = find_host_tool("devecocli").is_none();
+
+    if !need_hdc && !need_sign && !need_deveco {
+        emitter.log("✓ devecocli、hdc、hap-sign-tool 均已就绪，无需重复安装。");
+        emitter.step(1, total, "check-tools", "检测本机签名与调试工具链", "done");
+        emitter.progress(100, "签名工具链已就绪");
+        emitter.done(true, "签名工具链 (devecocli / hdc / hap-sign-tool) 已就绪");
+        return Ok(());
     }
+
+    emitter.log(&format!(
+        "待补齐工具: {}{}{}",
+        if need_hdc { "hdc " } else { "" },
+        if need_sign { "hap-sign-tool " } else { "" },
+        if need_deveco { "devecocli" } else { "" }
+    ));
+    emitter.step(1, total, "check-tools", "检测本机签名与调试工具链", "done");
+
+    // Step 2: Ensure HarmonyBrew (only when tools are missing and no standalone npm/clt satisfies them)
+    let has_brew = find_host_tool("brew").is_some();
+    let need_brew = !has_brew && (need_hdc || need_sign || (need_deveco && find_host_tool("npm").is_none()));
+    if need_brew {
+        emitter.step(2, total, "harmonybrew", "安装 HarmonyBrew（用于获取鸿蒙原生签名工具）", "running");
+        emitter.progress(28, "下载并安装 HarmonyBrew...");
+        let curl = find_host_tool("curl").unwrap_or_else(|| PathBuf::from("curl"));
+        let zsh = find_host_tool("zsh").unwrap_or_else(|| PathBuf::from("/bin/zsh"));
+        let script_path = PathBuf::from(format!("/tmp/harmonybrew-install-{}.sh", std::process::id()));
+        let _ = fs::remove_file(&script_path);
+
+        let mut dl = Command::new(&curl);
+        dl.args([
+            "-fsSL",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "15",
+            HARMONYBREW_INSTALL_URL,
+            "-o",
+            &script_path.to_string_lossy(),
+        ])
+        .env("PATH", host_path_env());
+        run_streamed(&mut dl, emitter, "curl")?;
+
+        let mut inst = Command::new(&zsh);
+        inst.arg(&script_path)
+            .env("NONINTERACTIVE", "1")
+            .env("PATH", host_path_env());
+        let res = run_streamed(&mut inst, emitter, "harmonybrew");
+        let _ = fs::remove_file(&script_path);
+        res?;
+
+        let brew_bin = home_dir().join(".harmonybrew/bin/brew");
+        if brew_bin.is_file() {
+            let zshrc = home_dir().join(".zshrc");
+            let cur = fs::read_to_string(&zshrc).unwrap_or_default();
+            if !cur.contains(".harmonybrew/bin/brew") {
+                let mut next = cur;
+                if !next.is_empty() && !next.ends_with('\n') {
+                    next.push('\n');
+                }
+                next.push_str(&format!(
+                    "\n# HarmonyBrew\neval \"$({} shellenv)\"\n",
+                    brew_bin.display()
+                ));
+                let _ = fs::write(&zshrc, next);
+            }
+        }
+        emitter.step(2, total, "harmonybrew", "安装 HarmonyBrew（用于获取鸿蒙原生签名工具）", "done");
+    } else {
+        emitter.step(2, total, "harmonybrew", "HarmonyBrew / 本机包环境已就绪，跳过", "skip");
+    }
+
+    // Step 3: Install lightweight ohos-sdk-toolchains (hdc + hap-sign-tool) & native node if needed
+    let still_need_hdc = find_host_tool("hdc").is_none();
+    let still_need_sign = find_host_tool("hap-sign-tool").is_none();
+    let still_need_npm = find_host_tool("devecocli").is_none() && find_host_tool("npm").is_none();
+    if still_need_hdc || still_need_sign || still_need_npm {
+        emitter.step(3, total, "toolchains", "安装鸿蒙工具链 (hdc / hap-sign-tool / node)", "running");
+        emitter.progress(56, "通过 HarmonyBrew 安装轻量签名工具包...");
+        let brew = find_host_tool("brew")
+            .ok_or_else(|| "未找到 brew，无法自动安装 ohos-sdk-toolchains。请手动安装华为 Command Line Tools 或 HarmonyBrew。".to_string())?;
+        let mut pkgs: Vec<&str> = Vec::new();
+        if still_need_hdc || still_need_sign {
+            pkgs.push("ohos-sdk-toolchains");
+        }
+        if still_need_npm {
+            pkgs.push("node");
+        }
+        let mut cmd = Command::new(&brew);
+        cmd.arg("install").args(&pkgs).env("PATH", host_path_env());
+        run_streamed(&mut cmd, emitter, "brew")?;
+        emitter.step(3, total, "toolchains", "安装鸿蒙工具链 (hdc / hap-sign-tool / node)", "done");
+    } else {
+        emitter.step(3, total, "toolchains", "hdc / hap-sign-tool / node 已就绪，跳过", "skip");
+    }
+
+    // Step 4: Install @deveco/deveco-cli via npm (prefer China npmmirror with npmjs fallback)
+    if find_host_tool("devecocli").is_none() {
+        emitter.step(4, total, "devecocli", "安装 DevEco CLI (devecocli)", "running");
+        emitter.progress(80, "通过 npm 安装 @deveco/deveco-cli...");
+        let npm = find_host_tool("npm")
+            .ok_or_else(|| "未找到鸿蒙原生 npm，无法安装 devecocli。".to_string())?;
+
+        let mut npm_env_prefix: Option<PathBuf> = None;
+        if !home_dir().join(".harmonybrew/bin").is_dir() {
+            let local_prefix = home_dir().join(".local");
+            let _ = fs::create_dir_all(local_prefix.join("bin"));
+            npm_env_prefix = Some(local_prefix);
+        }
+
+        let mut ok = false;
+        for registry in ["https://registry.npmmirror.com", "https://registry.npmjs.org"] {
+            emitter.log(&format!("尝试从 {} 安装 @deveco/deveco-cli ...", registry));
+            let mut cmd = Command::new(&npm);
+            cmd.args([
+                "install",
+                "-g",
+                "@deveco/deveco-cli",
+                &format!("--registry={}", registry),
+            ])
+            .env("PATH", host_path_env());
+            if let Some(ref pfx) = npm_env_prefix {
+                cmd.env("NPM_CONFIG_PREFIX", pfx);
+            }
+            if run_streamed(&mut cmd, emitter, "npm").is_ok() {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            return Err("安装 @deveco/deveco-cli 失败，请检查网络或手动执行: npm install -g @deveco/deveco-cli".to_string());
+        }
+        emitter.step(4, total, "devecocli", "安装 DevEco CLI (devecocli)", "done");
+    } else {
+        emitter.step(4, total, "devecocli", "devecocli 已就绪，跳过", "skip");
+    }
+
+    if !signing_tools_ready() {
+        return Err(format!(
+            "签名工具链仍不完整 (devecocli={}, hdc={}, hap-sign-tool={})，请检查 PATH 后重试。",
+            find_host_tool("devecocli").is_some(),
+            find_host_tool("hdc").is_some(),
+            find_host_tool("hap-sign-tool").is_some()
+        ));
+    }
+
+    emitter.progress(100, "签名工具链安装完成");
+    emitter.done(true, "HarmonyOS 签名工具链 (devecocli / hdc / hap-sign-tool) 已就绪");
+    Ok(())
 }
 
 pub fn check_auth_status() -> AuthStatus {
@@ -388,11 +609,11 @@ pub fn sign_and_install_hap(
     }
 
     let deveco = find_host_tool("devecocli")
-        .ok_or_else(|| "未找到 devecocli，请先安装 DevEco CLI (devecocli)".to_string())?;
+        .ok_or_else(|| "未找到 devecocli。可运行 `apt-ohos setup-signing-tools` 一键自动安装签名工具链，或加 `--skip-hap` 跳过图形容器安装。".to_string())?;
     let sign_tool = find_host_tool("hap-sign-tool")
-        .ok_or_else(|| "未找到 hap-sign-tool，请先安装 ohos-sdk 工具链".to_string())?;
+        .ok_or_else(|| "未找到 hap-sign-tool。可运行 `apt-ohos setup-signing-tools` 一键自动安装签名工具链，或安装华为 Command Line Tools。".to_string())?;
     let hdc = find_host_tool("hdc")
-        .ok_or_else(|| "未找到 hdc，请先安装鸿蒙调试工具链".to_string())?;
+        .ok_or_else(|| "未找到 hdc。可运行 `apt-ohos setup-signing-tools` 一键自动安装签名工具链，或安装华为 Command Line Tools。".to_string())?;
 
     // 1. Verify Huawei account login
     let auth = check_auth_status();
@@ -547,14 +768,21 @@ pub fn print_auth_json() {
     let auth = check_auth_status();
     let target = ensure_hdc_target().ok();
     let hap = is_hap_installed();
+    let has_brew = find_host_tool("brew").is_some();
+    let has_hdc = find_host_tool("hdc").is_some();
+    let has_sign = find_host_tool("hap-sign-tool").is_some();
+    let ready = auth.has_devecocli && has_hdc && has_sign;
     println!(
-        "{{\"hasDevecocli\":{},\"loggedIn\":{},\"user\":{},\"hdcTarget\":{},\"hapInstalled\":{},\"hasHapSignTool\":{}}}",
+        "{{\"hasBrew\":{},\"hasDevecocli\":{},\"hasHdc\":{},\"hasHapSignTool\":{},\"signingToolsReady\":{},\"loggedIn\":{},\"user\":{},\"hdcTarget\":{},\"hapInstalled\":{}}}",
+        has_brew,
         auth.has_devecocli,
+        has_hdc,
+        has_sign,
+        ready,
         auth.logged_in,
         json_opt_str(&auth.user),
         json_opt_str(&target),
         hap,
-        find_host_tool("hap-sign-tool").is_some(),
     );
 }
 

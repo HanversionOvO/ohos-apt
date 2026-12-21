@@ -22,10 +22,10 @@ curl -fsSL https://gitcode.com/MikannQAQ/ohos-apt/releases/download/v1.0.0/insta
 curl -fsSL https://raw.githubusercontent.com/HanversionOvO/ohos-apt/main/install.sh | sh
 ```
 
-安装脚本会自动并行测速并在 **GitCode** 与 **GitHub** 之间优选最快线路（也可通过 `APT_OHOS_SOURCE=gitcode` 或 `APT_OHOS_SOURCE=github` 手动指定），随后拉起交互式全屏 TUI（`apt-ohos`）与纯 Rust 部署引擎（`apt-ohos-engine`）：
-- 交互式选择软件源与安装目录，自动写入 `~/.zshrc` 环境变量并展示实时进度；
-- 支持可选安装图形显示支持组件（默认不勾选）；
-- 安装完成后，随时运行 `apt-ohos` 可管理当前环境、检查配置、控制服务或一键完整卸载。
+安装脚本采用纯 POSIX `sh` 编写，**无需预先安装 `bash`、HarmonyBrew 或 `devecocli`**，会自动并行测速并在 **GitCode** 与 **GitHub** 之间优选最快线路（也可通过 `APT_OHOS_SOURCE=gitcode` 或 `APT_OHOS_SOURCE=github` 手动指定），随后拉起交互式全屏 TUI（`apt-ohos`）与纯 Rust 部署引擎（`apt-ohos-engine`）：
+- 未安装 HarmonyBrew 时自动安装至 `~/.local/bin` 并写入 `~/.zshrc` 环境变量；
+- 核心 APT 与命令行环境零外部前置依赖；仅在勾选可选图形显示容器（默认不勾选）时按需使用鸿蒙签名工具链，若本机尚未安装，可在 TUI 中一键自动补齐（或运行 `apt-ohos setup-signing-tools`）；
+- 安装完成后，随时运行 `apt-ohos` 可管理当前环境、检查更新、控制服务或一键完整卸载。
 
 ## 常用命令
 

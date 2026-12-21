@@ -10,7 +10,10 @@ use deploy::{
     repair_install, uninstall_all, write_ubuntu_sources, InstallConfig, DEFAULT_MIRROR,
     DEFAULT_ROOT,
 };
-use hap::{home_dir, print_auth_json, print_decrypt_test, sign_and_install_hap, uninstall_hap};
+use hap::{
+    home_dir, print_auth_json, print_decrypt_test, setup_signing_tools, sign_and_install_hap,
+    uninstall_hap,
+};
 use json::EventEmitter;
 use update::{print_check_update_json, self_update, UpdateConfig};
 use std::env;
@@ -26,6 +29,15 @@ fn default_root() -> PathBuf {
 }
 
 fn default_bin_dir() -> PathBuf {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if parent.file_name().and_then(|n| n.to_str()) == Some("bin")
+                && !parent.to_string_lossy().contains("target/release")
+            {
+                return parent.to_path_buf();
+            }
+        }
+    }
     let hb = home_dir().join(".harmonybrew/bin");
     if hb.is_dir() {
         hb
@@ -54,6 +66,7 @@ fn usage() {
                        [--cache-dir <dir>] [--skip-hap] [--force-hap-sign] [--json]\n\
            hap-sign-install --hap <unsigned.hap> [--force-sign] [--json]\n\
            hap-uninstall [--json]\n\
+           setup-signing-tools [--json]\n\
            set-mirror --mirror <url> [--root <dir>]\n\
            configure-env [--root <dir>] [--bin-dir <dir>] [--json]\n\
            service <start|stop|restart> <gpu|gui|all> [--root <dir>] [--json]\n\
@@ -182,6 +195,7 @@ fn main() {
             }
         }
         "hap-uninstall" => uninstall_hap(&emitter).map(|_| emitter.done(true, "HAP 已卸载")),
+        "setup-signing-tools" => setup_signing_tools(&emitter),
         "set-mirror" => {
             let mut root = default_root();
             let mut mirror: Option<String> = None;

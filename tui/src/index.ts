@@ -86,6 +86,7 @@ function printCliHelp(): void {
     --dist-dir <dir>           本地 Release 制品目录
     --release-base <url>       自定义 GitHub Release 下载基址
   apt-ohos gui-install         单独安装 Linux GUI + GPU 与自动签装 HAP
+  apt-ohos setup-signing-tools 一键自动安装缺失的 HAP 签名工具链（HarmonyBrew / hdc / hap-sign-tool / devecocli）
   apt-ohos update [选项]       检查并无损原地更新 apt-ohos、核心运行时与已安装的 HAP
     --check                    仅检查版本差异（不执行更新）
     --force                    强制重新下载并刷新全部组件
@@ -211,7 +212,7 @@ async function handleNonInteractive(argv: string[]): Promise<boolean> {
     process.exit(await proc.exited);
   }
 
-  if (sub === "gui-install" || sub === "repair" || sub === "hap-sign-install" || sub === "service" || sub === "set-mirror" || sub === "configure-env") {
+  if (sub === "gui-install" || sub === "setup-signing-tools" || sub === "repair" || sub === "hap-sign-install" || sub === "service" || sub === "set-mirror" || sub === "configure-env") {
     const engine = findEngineBinary();
     const proc = Bun.spawn([engine, ...argv], {
       stdin: "inherit",
@@ -600,9 +601,11 @@ class FullscreenTui {
   private async beginWizardInstall(): Promise<void> {
     if (this.state.withGui) {
       this.state.auth = await queryAuth();
-      if (!this.state.auth.loggedIn) {
+      if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn) {
         this.state.authReturnTarget = "wizard-install";
-        this.state.authNotice = "您已勾选 Linux GUI 桌面，需要登录华为开发者账号以自动申请调试证书并签装显示容器 HAP。";
+        this.state.authNotice = !this.state.auth.signingToolsReady
+          ? "您已勾选可选 GUI 显示容器，但当前未检测到完整签名工具链（devecocli / hdc / hap-sign-tool）。按 Enter 可一键自动安装，或按 S 跳过 HAP 仅安装核心环境。"
+          : "您已勾选可选 GUI 显示容器，需要登录华为开发者账号以自动申请调试证书并签装显示容器 HAP。";
         this.state.screen = "huawei-auth";
         this.render();
         return;
@@ -622,7 +625,15 @@ class FullscreenTui {
       return;
     }
     if (seq === "\r" || seq === "\n") {
-      void this.triggerHuaweiLogin();
+      if (!this.state.auth?.signingToolsReady) {
+        void this.triggerInstallSigningTools();
+      } else {
+        void this.triggerHuaweiLogin();
+      }
+      return;
+    }
+    if (seq === "i" || seq === "I") {
+      void this.triggerInstallSigningTools();
       return;
     }
     if (seq === "r" || seq === "R") {
@@ -679,7 +690,26 @@ class FullscreenTui {
     }
   }
 
+  private async triggerInstallSigningTools(): Promise<void> {
+    await this.runStreamedTask("一键安装鸿蒙 HAP 签名工具链 (HarmonyBrew / ohos-sdk-toolchains / devecocli)", [
+      "setup-signing-tools",
+    ]);
+    this.state.auth = await queryAuth();
+    if (this.state.auth.signingToolsReady) {
+      this.state.authNotice = this.state.auth.loggedIn
+        ? `签名工具链已就绪且已登录华为账号 (${this.state.auth.user})！按 C 继续。`
+        : "签名工具链已安装就绪！现在按 Enter 启动华为开发者账号登录。";
+      this.state.screen = "huawei-auth";
+      this.render();
+    }
+  }
+
   private async triggerHuaweiLogin(): Promise<void> {
+    if (!this.state.auth?.hasDevecocli) {
+      this.state.authNotice = "当前未安装 devecocli，请先按 I（或 Enter）一键自动安装签名工具链，或按 S 跳过 HAP。";
+      this.render();
+      return;
+    }
     await this.runInteractiveSubprocess(
       ["devecocli", "auth", "login"],
       hostEnv(),
@@ -843,9 +873,11 @@ class FullscreenTui {
         }
         if (info.hapNeedsUpdate) {
           this.state.auth = await queryAuth();
-          if (!this.state.auth.loggedIn) {
+          if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn) {
             this.state.authReturnTarget = "self-update";
-            this.state.authNotice = `检测到图形容器 HAP 有新版本 (${info.latestHapVersion})，请先登录华为开发者账号以自动重签升级（或按 S 跳过 HAP 仅更新 CLI/运行时）。`;
+            this.state.authNotice = !this.state.auth.signingToolsReady
+              ? `检测到图形容器 HAP 有新版本 (${info.latestHapVersion})，当前缺少签名工具链；按 Enter 一键补齐，或按 S 跳过 HAP 仅更新 CLI/运行时。`
+              : `检测到图形容器 HAP 有新版本 (${info.latestHapVersion})，请先登录华为开发者账号以自动重签升级（或按 S 跳过 HAP 仅更新 CLI/运行时）。`;
             this.state.screen = "huawei-auth";
             this.render();
             return;
@@ -958,9 +990,11 @@ class FullscreenTui {
     switch (idx) {
       case 0: {
         this.state.auth = await queryAuth();
-        if (!this.state.auth.loggedIn) {
+        if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn) {
           this.state.authReturnTarget = "gui-panel-install";
-          this.state.authNotice = "安装 Linux GUI 与自动签装 HAP 前，请先登录华为开发者账号。";
+          this.state.authNotice = !this.state.auth.signingToolsReady
+            ? "安装并自动签装显示容器 HAP 需要签名工具链（devecocli / hdc / hap-sign-tool），按 Enter 可一键自动安装。"
+            : "安装 Linux GUI 与自动签装 HAP 前，请先登录华为开发者账号。";
           this.state.screen = "huawei-auth";
           this.render();
           return;
@@ -970,9 +1004,11 @@ class FullscreenTui {
       }
       case 1: {
         this.state.auth = await queryAuth();
-        if (!this.state.auth.loggedIn) {
+        if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn) {
           this.state.authReturnTarget = "hap-update";
-          this.state.authNotice = "更新并重签显示容器 HAP 前需要先登录华为开发者账号。";
+          this.state.authNotice = !this.state.auth.signingToolsReady
+            ? "更新并重签显示容器 HAP 需要签名工具链，按 Enter 一键自动安装。"
+            : "更新并重签显示容器 HAP 前需要先登录华为开发者账号。";
           this.state.screen = "huawei-auth";
           this.render();
           return;
@@ -982,9 +1018,11 @@ class FullscreenTui {
       }
       case 2: {
         this.state.auth = await queryAuth();
-        if (!this.state.auth.loggedIn) {
+        if (!this.state.auth.signingToolsReady || !this.state.auth.loggedIn) {
           this.state.authReturnTarget = "gui-panel-install";
-          this.state.authNotice = "签装 HAP 前需要先登录华为开发者账号。";
+          this.state.authNotice = !this.state.auth.signingToolsReady
+            ? "签装 HAP 需要签名工具链，按 Enter 一键自动安装。"
+            : "签装 HAP 前需要先登录华为开发者账号。";
           this.state.screen = "huawei-auth";
           this.render();
           return;
@@ -1300,10 +1338,11 @@ class FullscreenTui {
     const preflightLines = [
       `${C.subtext}主机架构:${C.reset} ${C.text}HarmonyOS PC (AArch64)${C.reset}    ` +
         `${C.subtext}/opt 可写:${C.reset} ${st?.optWritable !== false ? `${C.emerald}✓ 正常 (hmfs)${C.reset}` : `${C.coral}✗ 不可写${C.reset}`}    ` +
-        `${C.subtext}核心引擎:${C.reset} ${C.cyan}Rust 原生工具链${C.reset}`,
-      `${C.subtext}签名工具:${C.reset} ${auth?.hasDevecocli ? `${C.emerald}✓ devecocli${C.reset}` : `${C.amber}○ 缺少 devecocli${C.reset}`}  ` +
-        `${auth?.hasHapSignTool ? `${C.emerald}✓ hap-sign-tool${C.reset}` : `${C.amber}○ 缺少 hap-sign-tool${C.reset}`}  ` +
-        `${C.subtext}本机 HDC:${C.reset} ${auth?.hdcTarget ? `${C.emerald}${auth.hdcTarget}${C.reset}` : `${C.amber}未连接${C.reset}`}`,
+        `${C.subtext}基础 APT:${C.reset} ${C.emerald}✓ 零依赖（无需 HarmonyBrew / devecocli）${C.reset}`,
+      `${C.subtext}可选 GUI 签名工具:${C.reset} ${auth?.hasDevecocli ? `${C.emerald}✓ devecocli${C.reset}` : `${C.dim}○ 未装 devecocli${C.reset}`}  ` +
+        `${auth?.hasHdc ? `${C.emerald}✓ hdc${C.reset}` : `${C.dim}○ 未装 hdc${C.reset}`}  ` +
+        `${auth?.hasHapSignTool ? `${C.emerald}✓ hap-sign-tool${C.reset}` : `${C.dim}○ 未装 hap-sign-tool${C.reset}`}  ` +
+        `${auth?.signingToolsReady ? "" : `${C.cyan}(仅勾选 GUI 时按需自动安装)${C.reset}`}`,
     ];
     const preCard = box("系统预检 (Preflight)", preflightLines, w, { borderColor: C.border });
 
@@ -1379,18 +1418,25 @@ class FullscreenTui {
       `  ${C.emerald}3.${C.reset} 自动调用 ${C.cyan}hdc install -r${C.reset} 将已签名的显示容器安装到本机`,
       "",
       `${C.border}${"─".repeat(w - 6)}${C.reset}`,
-      `${C.subtext}当前账号状态:${C.reset} ${
+      `${C.subtext}签名工具:${C.reset} ` +
+        `${auth?.hasDevecocli ? `${C.emerald}✓ devecocli${C.reset}` : `${C.coral}✗ devecocli${C.reset}`}  ` +
+        `${auth?.hasHdc ? `${C.emerald}✓ hdc${C.reset}` : `${C.coral}✗ hdc${C.reset}`}  ` +
+        `${auth?.hasHapSignTool ? `${C.emerald}✓ hap-sign-tool${C.reset}` : `${C.coral}✗ hap-sign-tool${C.reset}`}  ` +
+        `${C.subtext}HarmonyBrew:${C.reset} ${auth?.hasBrew ? `${C.emerald}✓${C.reset}` : `${C.dim}未安装${C.reset}`}`,
+      `${C.subtext}华为账号:${C.reset} ${
         auth?.loggedIn
           ? `${C.emerald}${C.bold}✓ 已登录 (${auth.user})${C.reset}`
           : `${C.coral}${C.bold}✗ 未登录${C.reset}`
-      }    ${C.subtext}devecocli:${C.reset} ${auth?.hasDevecocli ? `${C.emerald}✓ 可用${C.reset}` : `${C.coral}✗ 未安装${C.reset}`}`,
+      }    ${C.subtext}本机 HDC:${C.reset} ${auth?.hdcTarget ? `${C.cyan}${auth.hdcTarget}${C.reset}` : `${C.amber}未连接${C.reset}`}`,
       "",
       `${C.amber}${this.state.authNotice}${C.reset}`,
       "",
-      `  ${badge("Enter", "info")} 立即登录华为开发者账号 (devecocli auth login)`,
-      `  ${badge("  R  ", "ok")} 重新检测登录状态`,
+      !auth?.signingToolsReady
+        ? `  ${badge("Enter / I", "info")} 一键自动安装缺失的签名工具链（HarmonyBrew + ohos-sdk-toolchains + devecocli）`
+        : `  ${badge("Enter", "info")} 立即登录华为开发者账号 (devecocli auth login)`,
+      `  ${badge("  R  ", "ok")} 重新检测工具链与登录状态`,
       this.state.authReturnTarget !== "dashboard"
-        ? `  ${badge("  S  ", "warn")} 暂不签装 HAP（仅安装 Linux 侧 GUI 软件包）`
+        ? `  ${badge("  S  ", "warn")} 跳过 HAP 签装（仅安装/更新核心环境，无需 HarmonyBrew/devecocli）`
         : `  ${badge(" Esc ", "warn")} 返回控制台`,
     ];
 
