@@ -9,17 +9,17 @@
 打开鸿蒙 PC「终端」，直接运行：
 
 ```bash
-curl -fsSL https://apt.ohos.wiki/install.sh | bash
+curl -fsSL https://apt.ohos.wiki/install.sh | sh
 ```
 
 或按网络线路直连 GitCode（国内推荐）/ GitHub：
 
 ```bash
 # GitCode 国内直连
-curl -fsSL https://gitcode.com/MikannQAQ/ohos-apt/releases/download/v1.0.0/install.sh | bash
+curl -fsSL https://gitcode.com/MikannQAQ/ohos-apt/releases/download/v1.0.0/install.sh | sh
 
 # GitHub 直连
-curl -fsSL https://raw.githubusercontent.com/HanversionOvO/ohos-apt/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/HanversionOvO/ohos-apt/main/install.sh | sh
 ```
 
 安装脚本会自动并行测速并在 **GitCode** 与 **GitHub** 之间优选最快线路（也可通过 `APT_OHOS_SOURCE=gitcode` 或 `APT_OHOS_SOURCE=github` 手动指定），随后拉起交互式全屏 TUI（`apt-ohos`）与纯 Rust 部署引擎（`apt-ohos-engine`）：

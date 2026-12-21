@@ -1,12 +1,12 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # ============================================================================
-# apt-ohos One-Line Installer for HarmonyOS PC (Homebrew-style)
+# apt-ohos One-Line Installer for HarmonyOS PC (Pure POSIX sh)
 #
 # Usage:
-#   curl -fsSL https://apt.ohos.wiki/install.sh | bash
+#   curl -fsSL https://apt.ohos.wiki/install.sh | sh
 #   # or direct from GitCode (China) / GitHub:
-#   curl -fsSL https://gitcode.com/MikannQAQ/ohos-apt/releases/download/v1.0.0/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/HanversionOvO/ohos-apt/main/install.sh | bash
+#   curl -fsSL https://gitcode.com/MikannQAQ/ohos-apt/releases/download/v1.0.0/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/HanversionOvO/ohos-apt/main/install.sh | sh
 #
 # Environment overrides:
 #   APT_OHOS_SOURCE        auto | gitcode | github (default: auto latency probe)
@@ -19,16 +19,16 @@
 #   APT_OHOS_BIN_DIR       Directory to install `apt-ohos` CLI/TUI
 #   APT_OHOS_NO_TUI=1      Only install the CLI/TUI binary without launching TUI
 # ============================================================================
-set -euo pipefail
+set -eu
 
-BOLD="\033[1m"
-CYAN="\033[38;2;34;211;238m"
-BLUE="\033[38;2;56;189;248m"
-GREEN="\033[38;2;52;211;153m"
-YELLOW="\033[38;2;251;191;36m"
-RED="\033[38;2;251;113;133m"
-DIM="\033[2m"
-RESET="\033[0m"
+BOLD='\033[1m'
+CYAN='\033[38;2;34;211;238m'
+BLUE='\033[38;2;56;189;248m'
+GREEN='\033[38;2;52;211;153m'
+YELLOW='\033[38;2;251;191;36m'
+RED='\033[38;2;251;113;133m'
+DIM='\033[2m'
+RESET='\033[0m'
 
 info()  { printf "${BLUE}${BOLD}==>${RESET} ${BOLD}%s${RESET}\n" "$*"; }
 ok()    { printf "${GREEN}${BOLD}  ✓${RESET} %s\n" "$*"; }
@@ -42,14 +42,14 @@ printf "${CYAN}${BOLD}  │${RESET}  ${DIM}Homebrew-style Installer · Bun Fulls
 printf "${CYAN}${BOLD}  ╰──────────────────────────────────────────────────────────╯${RESET}\n\n"
 
 ARCH="$(uname -m)"
-if [[ "$ARCH" != "aarch64" && "$ARCH" != "arm64" ]]; then
+if [ "$ARCH" != "aarch64" ] && [ "$ARCH" != "arm64" ]; then
     die "仅支持 ARM64 (aarch64) 架构的 HarmonyOS PC，当前架构: $ARCH"
 fi
 
 HOME_DIR="${HOME:-/storage/Users/currentUser}"
-if [[ -n "${APT_OHOS_BIN_DIR:-}" ]]; then
+if [ -n "${APT_OHOS_BIN_DIR:-}" ]; then
     BIN_DIR="$APT_OHOS_BIN_DIR"
-elif [[ -d "$HOME_DIR/.harmonybrew/bin" ]]; then
+elif [ -d "$HOME_DIR/.harmonybrew/bin" ]; then
     BIN_DIR="$HOME_DIR/.harmonybrew/bin"
 else
     BIN_DIR="$HOME_DIR/.local/bin"
@@ -62,7 +62,7 @@ SITE_BASE="${APT_OHOS_SITE_BASE:-https://apt.ohos.wiki}"
 SITE_BASE="${SITE_BASE%/}"
 DEFAULT_VERSION="v1.0.0"
 VERSION="${APT_OHOS_VERSION:-$DEFAULT_VERSION}"
-if [[ "$VERSION" == "latest" ]]; then
+if [ "$VERSION" = "latest" ]; then
     VERSION="$DEFAULT_VERSION"
 fi
 SOURCE_PREF="${APT_OHOS_SOURCE:-auto}"
@@ -73,49 +73,73 @@ SITE_REL_BASE="${SITE_BASE}/releases/download/${VERSION}"
 
 # Auto-detect local ./dist when running install.sh directly from a cloned repo
 LOCAL_DIST="${APT_OHOS_LOCAL_DIST:-}"
-if [[ -z "$LOCAL_DIST" && -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
-    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    if [[ -f "$SCRIPT_DIR/dist/apt-ohos-engine-ohos-arm64" && -f "$SCRIPT_DIR/dist/apt-ohos-tui-ohos-arm64.tar.gz" ]]; then
-        LOCAL_DIST="$SCRIPT_DIR/dist"
-    fi
+if [ -z "$LOCAL_DIST" ]; then
+    case "${0:-}" in
+        */install.sh|install.sh)
+            if [ -f "$0" ]; then
+                SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+                if [ -f "$SCRIPT_DIR/dist/apt-ohos-engine-ohos-arm64" ] && [ -f "$SCRIPT_DIR/dist/apt-ohos-tui-ohos-arm64.tar.gz" ]; then
+                    LOCAL_DIST="$SCRIPT_DIR/dist"
+                fi
+            fi
+            ;;
+    esac
 fi
 
 TMP_DIR="$(mktemp -d /tmp/apt-ohos-install-XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'rm -rf "$TMP_DIR"' 0
 
-# Probe a release base by fetching SHA256SUMS and validating its real content (reject HTML error pages)
+# Convert decimal seconds (e.g. "0.417153" or "1.05") to integer milliseconds in pure POSIX sh
+secs_to_ms() {
+    _raw="$1"
+    _sec="${_raw%%.*}"
+    [ -n "$_sec" ] || _sec="0"
+    case "$_raw" in
+        *.*) _frac="${_raw#*.}000" ;;
+        *)   _frac="000" ;;
+    esac
+    # Extract first 3 digits of fractional part without relying on awk/bc
+    _d1="${_frac%"${_frac#?}"}"; _r1="${_frac#?}"
+    _d2="${_r1%"${_r1#?}"}";     _r2="${_r1#?}"
+    _d3="${_r2%"${_r2#?}"}"
+    # Strip leading zeros safely to avoid octal interpretation in $((...))
+    _sec="${_sec#0}"; [ -n "$_sec" ] || _sec="0"
+    _ms_str="${_d1}${_d2}${_d3}"
+    while [ "${#_ms_str}" -gt 1 ] && [ "${_ms_str#0}" != "$_ms_str" ]; do
+        _ms_str="${_ms_str#0}"
+    done
+    printf '%s\n' "$(( _sec * 1000 + _ms_str ))"
+}
+
+# Probe a release base by fetching SHA256SUMS and validating real content (reject HTML error pages)
 probe_origin() {
-    local base="$1"
-    local out_file="$2"
-    local body_file="${out_file}.body"
-    local t
-    if t="$(curl -fsSL --connect-timeout 3 --max-time 5 -o "$body_file" -w '%{time_total}' "${base}/SHA256SUMS" 2>/dev/null)" \
-       && grep -q "apt-ohos-engine-ohos-arm64" "$body_file" 2>/dev/null; then
-        # Convert seconds (e.g. 0.417153) to integer milliseconds without awk/bc dependency
-        local ms
-        ms="$(awk -v v="$t" 'BEGIN { printf "%d", v * 1000 }' 2>/dev/null || echo 500)"
-        printf '%s\n' "$ms" > "$out_file"
+    _p_base="$1"
+    _p_out="$2"
+    _p_body="${_p_out}.body"
+    if _p_t="$(curl -fsSL --connect-timeout 3 --max-time 5 -o "$_p_body" -w '%{time_total}' "${_p_base}/SHA256SUMS" 2>/dev/null)" \
+       && grep -q "apt-ohos-engine-ohos-arm64" "$_p_body" 2>/dev/null; then
+        secs_to_ms "$_p_t" > "$_p_out"
     else
-        printf '999999\n' > "$out_file"
+        printf '999999\n' > "$_p_out"
     fi
 }
 
 RELEASE_BASE=""
-FALLBACK_BASES=()
+FALLBACK_LIST=""
 
-if [[ -n "$LOCAL_DIST" ]]; then
+if [ -n "$LOCAL_DIST" ]; then
     RELEASE_BASE="$GITCODE_BASE"
-    FALLBACK_BASES=("$GITHUB_BASE" "$SITE_REL_BASE")
-elif [[ -n "${APT_OHOS_RELEASE_BASE:-}" ]]; then
+    FALLBACK_LIST="$GITHUB_BASE $SITE_REL_BASE"
+elif [ -n "${APT_OHOS_RELEASE_BASE:-}" ]; then
     RELEASE_BASE="${APT_OHOS_RELEASE_BASE%/}"
-    FALLBACK_BASES=("$GITCODE_BASE" "$GITHUB_BASE" "$SITE_REL_BASE")
-elif [[ "$SOURCE_PREF" == "gitcode" ]]; then
+    FALLBACK_LIST="$GITCODE_BASE $GITHUB_BASE $SITE_REL_BASE"
+elif [ "$SOURCE_PREF" = "gitcode" ]; then
     RELEASE_BASE="$GITCODE_BASE"
-    FALLBACK_BASES=("$GITHUB_BASE" "$SITE_REL_BASE")
+    FALLBACK_LIST="$GITHUB_BASE $SITE_REL_BASE"
     info "使用指定线路: GitCode (${GITCODE_REPO})"
-elif [[ "$SOURCE_PREF" == "github" ]]; then
+elif [ "$SOURCE_PREF" = "github" ]; then
     RELEASE_BASE="$GITHUB_BASE"
-    FALLBACK_BASES=("$GITCODE_BASE" "$SITE_REL_BASE")
+    FALLBACK_LIST="$GITCODE_BASE $SITE_REL_BASE"
     info "使用指定线路: GitHub (${GITHUB_REPO})"
 else
     info "正在并行检测 GitCode / GitHub 下载线路..."
@@ -129,61 +153,56 @@ else
     GC_MS="$(cat "$TMP_DIR/probe_gitcode" 2>/dev/null || echo 999999)"
     GH_MS="$(cat "$TMP_DIR/probe_github" 2>/dev/null || echo 999999)"
 
-    if (( GC_MS < 999999 && (GH_MS >= 999999 || GC_MS <= GH_MS) )); then
+    if [ "$GC_MS" -lt 999999 ] && { [ "$GH_MS" -ge 999999 ] || [ "$GC_MS" -le "$GH_MS" ]; }; then
         RELEASE_BASE="$GITCODE_BASE"
-        FALLBACK_BASES=("$GITHUB_BASE" "$SITE_REL_BASE")
-        if (( GH_MS < 999999 )); then
+        FALLBACK_LIST="$GITHUB_BASE $SITE_REL_BASE"
+        if [ "$GH_MS" -lt 999999 ]; then
             ok "优选线路: GitCode (${GC_MS}ms)  [备选 GitHub: ${GH_MS}ms]"
         else
             ok "优选线路: GitCode (${GC_MS}ms)  [GitHub 不可达]"
         fi
-    elif (( GH_MS < 999999 )); then
+    elif [ "$GH_MS" -lt 999999 ]; then
         RELEASE_BASE="$GITHUB_BASE"
-        FALLBACK_BASES=("$GITCODE_BASE" "$SITE_REL_BASE")
-        if (( GC_MS < 999999 )); then
+        FALLBACK_LIST="$GITCODE_BASE $SITE_REL_BASE"
+        if [ "$GC_MS" -lt 999999 ]; then
             ok "优选线路: GitHub (${GH_MS}ms)  [备选 GitCode: ${GC_MS}ms]"
         else
             ok "优选线路: GitHub (${GH_MS}ms)  [GitCode 不可达]"
         fi
     else
         RELEASE_BASE="$SITE_REL_BASE"
-        FALLBACK_BASES=("$GITCODE_BASE" "$GITHUB_BASE")
+        FALLBACK_LIST="$GITCODE_BASE $GITHUB_BASE"
         warn "直连测速均超时，回退至官网线路: ${SITE_REL_BASE}"
     fi
 fi
 
 fetch_asset() {
-    local name="$1"
-    local dst="$2"
-    if [[ -n "$LOCAL_DIST" && -f "$LOCAL_DIST/$name" ]]; then
-        cp -f "$LOCAL_DIST/$name" "$dst"
-        ok "使用本地制品: $LOCAL_DIST/$name"
+    _f_name="$1"
+    _f_dst="$2"
+    if [ -n "$LOCAL_DIST" ] && [ -f "$LOCAL_DIST/$_f_name" ]; then
+        cp -f "$LOCAL_DIST/$_f_name" "$_f_dst"
+        ok "使用本地制品: $LOCAL_DIST/$_f_name"
         return 0
     fi
-    local candidates=("$RELEASE_BASE")
-    local fb
-    for fb in "${FALLBACK_BASES[@]}"; do
-        if [[ -n "$fb" && "$fb" != "$RELEASE_BASE" ]]; then
-            candidates+=("$fb")
-        fi
-    done
 
-    local tried=0
-    local base url
-    for base in "${candidates[@]}"; do
-        url="${base}/${name}"
-        if (( tried == 0 )); then
-            info "下载 ${name} (${url})..."
-        else
-            warn "切换备选线路下载: ${url}"
+    _f_tried=0
+    for _f_base in $RELEASE_BASE $FALLBACK_LIST; do
+        if [ "$_f_tried" -gt 0 ] && [ "$_f_base" = "$RELEASE_BASE" ]; then
+            continue
         fi
-        if curl -fL --retry 2 --connect-timeout 15 --progress-bar "$url" -o "$dst"; then
-            RELEASE_BASE="$base"
+        _f_url="${_f_base}/${_f_name}"
+        if [ "$_f_tried" -eq 0 ]; then
+            info "下载 ${_f_name} (${_f_url})..."
+        else
+            warn "切换备选线路下载: ${_f_url}"
+        fi
+        if curl -fL --retry 2 --connect-timeout 15 --progress-bar "$_f_url" -o "$_f_dst"; then
+            RELEASE_BASE="$_f_base"
             return 0
         fi
-        tried=$((tried + 1))
+        _f_tried=$(( _f_tried + 1 ))
     done
-    die "所有线路均下载失败: ${name}（可设置 APT_OHOS_SOURCE=gitcode|github 或 APT_OHOS_LOCAL_DIST）"
+    die "所有线路均下载失败: ${_f_name}（可设置 APT_OHOS_SOURCE=gitcode|github 或 APT_OHOS_LOCAL_DIST）"
 }
 
 info "正在获取 apt-ohos 交互式 TUI 与 Rust 核心引擎..."
@@ -192,17 +211,17 @@ fetch_asset "apt-ohos-tui-ohos-arm64.tar.gz" "$TMP_DIR/apt-ohos-tui.tar.gz"
 
 info "正在安装命令到 ${BIN_DIR} ..."
 tar -xzf "$TMP_DIR/apt-ohos-tui.tar.gz" -C "$TMP_DIR"
-[[ -f "$TMP_DIR/apt-ohos" ]] || die "压缩包内未找到 apt-ohos 可执行文件"
+[ -f "$TMP_DIR/apt-ohos" ] || die "压缩包内未找到 apt-ohos 可执行文件"
 
 install_bin() {
-    local src="$1"
-    local dst="$2"
-    cp -f "$src" "${dst}.new"
-    chmod 0755 "${dst}.new"
+    _i_src="$1"
+    _i_dst="$2"
+    cp -f "$_i_src" "${_i_dst}.new"
+    chmod 0755 "${_i_dst}.new"
     if command -v selfsign >/dev/null 2>&1; then
-        selfsign --force "${dst}.new" >/dev/null 2>&1 || true
+        selfsign --force "${_i_dst}.new" >/dev/null 2>&1 || true
     fi
-    mv -f "${dst}.new" "$dst"
+    mv -f "${_i_dst}.new" "$_i_dst"
 }
 
 install_bin "$TMP_DIR/apt-ohos-engine" "$BIN_DIR/apt-ohos-engine"
@@ -212,7 +231,7 @@ ok "已安装: $BIN_DIR/apt-ohos-engine"
 
 # Ensure BIN_DIR is in ~/.zshrc so `apt-ohos` is globally available right away
 ZSHRC="$HOME_DIR/.zshrc"
-if [[ ! -f "$ZSHRC" ]] || ! grep -Fq "$BIN_DIR" "$ZSHRC" 2>/dev/null; then
+if [ ! -f "$ZSHRC" ] || ! grep -Fq "$BIN_DIR" "$ZSHRC" 2>/dev/null; then
     {
         printf '\n# apt-ohos CLI PATH\n'
         printf 'case ":$PATH:" in *":%s:"*) ;; *) export PATH="%s:$PATH" ;; esac\n' "$BIN_DIR" "$BIN_DIR"
@@ -221,9 +240,13 @@ if [[ ! -f "$ZSHRC" ]] || ! grep -Fq "$BIN_DIR" "$ZSHRC" 2>/dev/null; then
 fi
 
 FALLBACK_JOINED=""
-for fb in "${FALLBACK_BASES[@]}"; do
-    if [[ -n "$fb" && "$fb" != "$RELEASE_BASE" ]]; then
-        FALLBACK_JOINED="${FALLBACK_JOINED:+${FALLBACK_JOINED},}${fb}"
+for _fb in $FALLBACK_LIST; do
+    if [ -n "$_fb" ] && [ "$_fb" != "$RELEASE_BASE" ]; then
+        if [ -n "$FALLBACK_JOINED" ]; then
+            FALLBACK_JOINED="${FALLBACK_JOINED},${_fb}"
+        else
+            FALLBACK_JOINED="$_fb"
+        fi
     fi
 done
 
@@ -233,27 +256,35 @@ export APT_OHOS_FALLBACK_BASES="$FALLBACK_JOINED"
 {
     printf 'APT_OHOS_RELEASE_BASE=%s\n' "$RELEASE_BASE"
     printf 'APT_OHOS_FALLBACK_BASES=%s\n' "$FALLBACK_JOINED"
-    if [[ -n "$LOCAL_DIST" ]]; then
+    if [ -n "$LOCAL_DIST" ]; then
         printf 'APT_OHOS_LOCAL_DIST=%s\n' "$LOCAL_DIST"
     fi
 } > "$HOME_DIR/.apt-ohos-source"
-if [[ -n "$LOCAL_DIST" ]]; then
+if [ -n "$LOCAL_DIST" ]; then
     export APT_OHOS_LOCAL_DIST="$LOCAL_DIST"
 fi
 
 printf "\n"
 ok "apt-ohos 引导程序准备完成！"
 
-if [[ "${APT_OHOS_NO_TUI:-0}" == "1" ]]; then
+if [ "${APT_OHOS_NO_TUI:-0}" = "1" ]; then
     info "已设置 APT_OHOS_NO_TUI=1，请随时运行 \`apt-ohos\` 启动交互式界面。"
     exit 0
 fi
 
-# Launch interactive fullscreen TUI (attach /dev/tty cleanly when piped via curl | bash)
-if [[ -t 0 && -t 1 ]]; then
-    exec "$BIN_DIR/apt-ohos" "$@"
-elif [[ -r /dev/tty && -w /dev/tty ]]; then
-    exec "$BIN_DIR/apt-ohos" "$@" </dev/tty >/dev/tty 2>/dev/tty
+# Launch interactive fullscreen TUI (attach /dev/tty cleanly when piped via curl | sh)
+if [ -t 0 ] && [ -t 1 ]; then
+    if [ "$#" -gt 0 ]; then
+        exec "$BIN_DIR/apt-ohos" "$@"
+    else
+        exec "$BIN_DIR/apt-ohos"
+    fi
+elif [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    if [ "$#" -gt 0 ]; then
+        exec "$BIN_DIR/apt-ohos" "$@" </dev/tty >/dev/tty 2>/dev/tty
+    else
+        exec "$BIN_DIR/apt-ohos" </dev/tty >/dev/tty 2>/dev/tty
+    fi
 else
     warn "当前会话未检测到交互式 TTY，已跳过自动打开 TUI。"
     info "请在终端中运行: apt-ohos"

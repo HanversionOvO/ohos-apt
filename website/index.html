@@ -329,7 +329,7 @@
 
     <div class="install-bar" id="install-bar">
       <span class="prompt">$</span>
-      <code id="install-cmd">curl -fsSL https://apt.ohos.wiki/install.sh | bash</code>
+      <code id="install-cmd">curl -fsSL https://apt.ohos.wiki/install.sh | sh</code>
       <button class="copy-btn" id="copy-btn" type="button">复制</button>
     </div>
     <div class="src-row">
@@ -721,9 +721,9 @@
 
       /* Source Switch & Copy */
       const cmds = {
-        mirror: "curl -fsSL https://apt.ohos.wiki/install.sh | bash",
-        gitcode: "curl -fsSL https://gitcode.com/MikannQAQ/ohos-apt/releases/download/v1.0.0/install.sh | bash",
-        github: "curl -fsSL https://raw.githubusercontent.com/HanversionOvO/ohos-apt/main/install.sh | bash"
+        mirror: "curl -fsSL https://apt.ohos.wiki/install.sh | sh",
+        gitcode: "curl -fsSL https://gitcode.com/MikannQAQ/ohos-apt/releases/download/v1.0.0/install.sh | sh",
+        github: "curl -fsSL https://raw.githubusercontent.com/HanversionOvO/ohos-apt/main/install.sh | sh"
       };
       const installCmd = document.getElementById("install-cmd");
       const copyBtn = document.getElementById("copy-btn");
