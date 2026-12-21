@@ -1,0 +1,7 @@
+[Unit]
+Description=apt-ohos Hardware GPU Bridge (Maleoon 916 virgl_test_server)
+
+[Service]
+Type=simple
+WorkingDirectory=/tmp
+ExecStart=/usr/libexec/apt-ohos-gpu-start

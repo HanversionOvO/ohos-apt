@@ -1,0 +1,54 @@
+--- a/elf/dl-map-segments.h	2026-10-14 13:21:37.237934478 +0800
++++ b/elf/dl-map-segments.h	2026-10-14 13:44:18.610936022 +0800
+@@ -25,9 +25,34 @@
+ _dl_map_segment (const struct loadcmd *c, ElfW(Addr) mappref,
+ 		 const size_t maplength, int fd)
+ {
++  /* OHOS: the HongMeng kernel only permits PROT_EXEC file mappings over
++     pages that belong to an executable PT_LOAD segment, so the whole-span
++     mapping must not carry PROT_EXEC when the span extends past this
++     segment's own extent.  Map the span without PROT_EXEC first, then map
++     this segment's own extent separately with its real protections.  */
++  int first_prot = c->prot;
++  if (first_prot & PROT_EXEC)
++    first_prot = PROT_READ;
++
+   if (__glibc_likely (c->mapalign <= GLRO(dl_pagesize)))
+-    return (ElfW(Addr)) __mmap ((void *) mappref, maplength, c->prot,
+-				MAP_COPY|MAP_FILE, fd, c->mapoff);
++    {
++      ElfW(Addr) map_start
++	= (ElfW(Addr)) __mmap ((void *) mappref, maplength, first_prot,
++			       MAP_COPY|MAP_FILE, fd, c->mapoff);
++      if (__glibc_unlikely ((void *) map_start == MAP_FAILED))
++	return map_start;
++      if (first_prot != c->prot
++	  && __glibc_unlikely (__mmap ((void *) map_start,
++				       c->mapend - c->mapstart, c->prot,
++				       MAP_COPY|MAP_FILE|MAP_FIXED, fd,
++				       c->mapoff)
++			       == MAP_FAILED))
++	{
++	  __munmap ((void *) map_start, maplength);
++	  return (ElfW(Addr)) MAP_FAILED;
++	}
++      return map_start;
++    }
+ 
+   /* If the segment alignment > the page size, allocate enough space to
+      ensure that the segment can be properly aligned.  */
+@@ -42,8 +67,13 @@
+     return map_start;
+ 
+   ElfW(Addr) map_start_aligned = ALIGN_UP (map_start, c->mapalign);
++  /* OHOS: same restriction as above; only this segment's own extent may be
++     mapped from the file with PROT_EXEC.  The rest of the reservation stays
++     PROT_NONE and is remapped by the per-segment loop.  */
++  size_t first_len
++    = (c->prot & PROT_EXEC) ? c->mapend - c->mapstart : maplength;
+   map_start_aligned = (ElfW(Addr)) __mmap ((void *) map_start_aligned,
+-					   maplength, c->prot,
++					   first_len, c->prot,
+ 					   MAP_COPY|MAP_FILE|MAP_FIXED,
+ 					   fd, c->mapoff);
+   if (__glibc_unlikely ((void *) map_start_aligned == MAP_FAILED))

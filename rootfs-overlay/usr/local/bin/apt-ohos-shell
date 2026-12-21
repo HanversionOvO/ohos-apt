@@ -1,0 +1,9 @@
+#!/bin/sh
+# Enter a native Ubuntu 24.04 bash shell inside apt-ohos (unified /tmp, PATH,
+# bash-completion, TLS CA certs, and full FHS view).
+ROOT="$(/usr/libexec/apt-ohos info 2>/dev/null | sed -n 's/^root=//p')"
+[ -n "$ROOT" ] || ROOT="/opt/apt-ohos"
+# shellcheck disable=SC1090
+. "$ROOT/env.sh"
+export SHELL="/bin/bash"
+exec /bin/bash -i "$@"

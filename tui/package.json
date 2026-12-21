@@ -1,0 +1,10 @@
+{
+  "name": "apt-ohos-tui",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun run src/index.ts",
+    "build": "bun build --compile src/index.ts --outfile dist/apt-ohos && selfsign --force dist/apt-ohos"
+  }
+}

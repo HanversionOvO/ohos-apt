@@ -1,0 +1,142 @@
+#!/bin/bash
+# Start apt-ohos X11 display server (Xvnc :1 on 127.0.0.1:5901) + D-Bus + Openbox.
+set -euo pipefail
+
+export DISPLAY=":1"
+export HOME="${HOME:-/root}"
+export XDG_RUNTIME_DIR="/run/apt-ohos-xdg"
+mkdir -p /tmp/.X11-unix "$XDG_RUNTIME_DIR"
+chmod 1777 /tmp/.X11-unix 2>/dev/null || chmod 0777 /tmp/.X11-unix
+chmod 0700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+
+# Auto-start Maleoon 916 hardware GPU bridge (virgl_test_server) if installed
+if [[ -x "${APT_OHOS_ROOT:-/opt/apt-ohos}/rt/bin/virgl_test_server" ]] && command -v systemctl >/dev/null 2>&1; then
+    if ! systemctl is-active -q apt-ohos-gpu 2>/dev/null; then
+        systemctl start apt-ohos-gpu >/dev/null 2>&1 || true
+    fi
+    if [[ -S /tmp/.virgl_test ]]; then
+        export GALLIUM_DRIVER="virpipe"
+    fi
+fi
+
+# Clean stale lock from crashed previous Xvnc
+rm -f /tmp/.X1-lock /tmp/.X11-unix/X1
+
+# Start Xtigervnc on localhost:5901 (3120x2080 @ 192 DPI native 2x HiDPI for MateBook Pro)
+/usr/bin/Xtigervnc :1 \
+    -localhost yes \
+    -rfbport 5901 \
+    -SecurityTypes None \
+    -geometry 3120x2080 \
+    -dpi 192 \
+    -depth 24 \
+    -AlwaysShared \
+    -AcceptSetDesktopSize=1 \
+    +extension MIT-SHM \
+    -noreset \
+    -pn \
+    -nolisten tcp &
+XVNC_PID=$!
+
+WM_PID=""
+BRIDGE_PID=""
+DBUS_SESSION_BUS_PID=""
+cleanup() {
+    [[ -n "$BRIDGE_PID" ]] && kill -TERM "$BRIDGE_PID" 2>/dev/null || true
+    [[ -n "$WM_PID" ]] && kill -TERM "$WM_PID" 2>/dev/null || true
+    [[ -n "$DBUS_SESSION_BUS_PID" ]] && kill -TERM "$DBUS_SESSION_BUS_PID" 2>/dev/null || true
+    kill -TERM "$XVNC_PID" 2>/dev/null || true
+    wait "$XVNC_PID" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+# Wait for X11 socket
+for _ in $(seq 1 50); do
+    if [[ -S /tmp/.X11-unix/X1 ]]; then
+        break
+    fi
+    sleep 0.1
+done
+
+# Configure HiDPI Xft/Xcursor resources so fonts & cursors are razor-sharp at 1:1 physical pixels
+if command -v xrdb >/dev/null 2>&1; then
+    xrdb -merge <<'XRES'
+Xft.dpi: 192
+Xft.antialias: 1
+Xft.hinting: 1
+Xft.hintstyle: hintslight
+Xft.rgba: rgb
+Xcursor.theme: Adwaita
+Xcursor.size: 36
+XTerm*faceName: DejaVu Sans Mono
+XTerm*faceSize: 11
+XTerm*background: #0D1117
+XTerm*foreground: #E6EDF3
+XRES
+fi
+
+export XCURSOR_THEME="Adwaita"
+export XCURSOR_SIZE="36"
+# Single source of truth for 2x HiDPI: Xtigervnc -dpi 192 + Xft.dpi: 192.
+# Do NOT stack GDK_SCALE=2 or QT_SCALE_FACTOR=2 on top of 192 DPI (causes 4x double-scaling!).
+unset GDK_SCALE GDK_DPI_SCALE QT_SCALE_FACTOR 2>/dev/null || true
+export QT_AUTO_SCREEN_SCALE_FACTOR="1"
+
+# Configure sleek dark desktop background & Openbox WM with D-Bus session
+xsetroot -solid "#161B22" 2>/dev/null || true
+
+# Ensure Openbox config (sleek dark Onyx theme with HiDPI-proportioned titlebar) & menu
+mkdir -p "$HOME/.config/openbox"
+if [[ ! -f "$HOME/.config/openbox/rc.xml" ]]; then
+    cp -f /etc/xdg/openbox/rc.xml "$HOME/.config/openbox/rc.xml" 2>/dev/null || true
+fi
+if [[ -f "$HOME/.config/openbox/rc.xml" ]]; then
+    sed -i 's|<name>Clearlooks</name>|<name>Onyx</name>|' "$HOME/.config/openbox/rc.xml" 2>/dev/null || true
+    sed -i 's|<titleLayout>[^<]*</titleLayout>|<titleLayout>NLIMC</titleLayout>|' "$HOME/.config/openbox/rc.xml" 2>/dev/null || true
+    sed -i 's|<size>8</size>|<size>11</size>|g' "$HOME/.config/openbox/rc.xml" 2>/dev/null || true
+fi
+if [[ ! -f "$HOME/.config/openbox/menu.xml" ]]; then
+    cat > "$HOME/.config/openbox/menu.xml" <<'MENU'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu xmlns="http://openbox.org/3.4/menu">
+  <menu id="root-menu" label="Ubuntu (apt-ohos)">
+    <item label="Terminal (xterm)">
+      <action name="Execute"><command>xterm -fa "DejaVu Sans Mono" -fs 12 -bg "#0D1117" -fg "#E6EDF3"</command></action>
+    </item>
+    <item label="OpenGL Gears (glxgears)">
+      <action name="Execute"><command>glxgears</command></action>
+    </item>
+    <item label="Clock (xclock)">
+      <action name="Execute"><command>xclock</command></action>
+    </item>
+    <separator />
+    <item label="Reconfigure Openbox">
+      <action name="Reconfigure" />
+    </item>
+  </menu>
+</openbox_menu>
+MENU
+fi
+
+if command -v dbus-daemon >/dev/null 2>&1; then
+    rm -f "$XDG_RUNTIME_DIR/bus"
+    dbus-daemon --session --address="unix:path=$XDG_RUNTIME_DIR/bus" --nofork --nopidfile >/dev/null 2>&1 &
+    DBUS_SESSION_BUS_PID=$!
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+elif command -v dbus-launch >/dev/null 2>&1; then
+    eval "$(dbus-launch --sh-syntax)"
+    export DBUS_SESSION_BUS_ADDRESS
+fi
+
+openbox &
+WM_PID=$!
+
+# Start seamless rootless X11 -> HarmonyOS frameless window bridge
+if [[ "${APT_OHOS_SEAMLESS:-1}" != "0" ]] && [[ -x /usr/libexec/apt-ohos-wm-bridge ]]; then
+    sleep 0.4
+    /usr/libexec/apt-ohos-wm-bridge &
+    BRIDGE_PID=$!
+fi
+
+# Keep foreground alive tied to Xvnc PID for systemctl tracking
+wait "$XVNC_PID"

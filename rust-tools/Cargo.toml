@@ -1,0 +1,15 @@
+[package]
+name = "apt-ohos-engine"
+version = "1.0.0"
+edition = "2021"
+description = "Native HarmonyOS Rust toolchain engine for apt-ohos (installer, HAP auto-signer, service/env manager, source patcher)"
+
+[[bin]]
+name = "apt-ohos-engine"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = true

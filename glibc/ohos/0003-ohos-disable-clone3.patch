@@ -1,0 +1,14 @@
+--- a/sysdeps/unix/sysv/linux/clone-internal.c	2026-10-14 15:18:57.106725848 +0800
++++ b/sysdeps/unix/sysv/linux/clone-internal.c	2026-10-14 15:19:55.327105439 +0800
+@@ -76,7 +76,10 @@
+ # if __ASSUME_CLONE3
+   return __clone3 (cl_args, sizeof (*cl_args), func, arg);
+ # else
+-  static int clone3_supported = 1;
++  /* OHOS: the HongMeng kernel kills the clone3 syscall with SIGSYS
++     instead of returning ENOSYS, so never attempt it and always take
++     the clone fallback below.  */
++  static int clone3_supported = 0;
+   if (atomic_load_relaxed (&clone3_supported) == 1)
+     {
+       int ret = __clone3 (cl_args, sizeof (*cl_args), func, arg);

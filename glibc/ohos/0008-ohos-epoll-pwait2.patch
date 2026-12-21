@@ -1,0 +1,30 @@
+--- a/sysdeps/unix/sysv/linux/epoll_pwait2.c
++++ b/sysdeps/unix/sysv/linux/epoll_pwait2.c
+@@ -16,6 +16,10 @@
+    License along with the GNU C Library; if not, see
+    <https://www.gnu.org/licenses/>.  */
+ 
++/* OHOS: the HongMeng kernel kills the epoll_pwait2 syscall with SIGSYS,
++   so translate to epoll_pwait (millisecond precision, rounding up).  */
++
++#include <stdint.h>
+ #include <sys/epoll.h>
+ #include <sysdep.h>
+ 
+@@ -23,8 +27,14 @@
+ __epoll_pwait2_time64 (int fd, struct epoll_event *ev, int maxev,
+ 		       const struct __timespec64 *tmo, const sigset_t *s)
+ {
+-  /* The syscall only supports 64-bit time_t.  */
+-  return SYSCALL_CANCEL (epoll_pwait2, fd, ev, maxev, tmo, s, __NSIG_BYTES);
++  int timeout = -1;
++  if (tmo != NULL)
++    {
++      uint64_t ns = tmo->tv_sec * (uint64_t) 1000000000 + tmo->tv_nsec;
++      uint64_t ms = (ns + 999999) / 1000000;
++      timeout = ms > INT32_MAX ? INT32_MAX : (int) ms;
++    }
++  return epoll_pwait (fd, ev, maxev, timeout, s);
+ }
+ #if __TIMESIZE != 64
+ libc_hidden_def (__epoll_pwait2_time64)

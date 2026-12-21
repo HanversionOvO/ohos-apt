@@ -1,0 +1,106 @@
+--- a/sysdeps/unix/sysv/linux/aarch64/syscall.S	2026-10-14 13:39:44.585817084 +0000
++++ b/sysdeps/unix/sysv/linux/aarch64/syscall.S	2026-10-14 13:39:45.261828002 +0000
+@@ -28,6 +28,95 @@
+ 
+ ENTRY (syscall)
+ 	uxtw	x8, w0
++	/* OHOS: the HongMeng kernel's security policy intercepts these
++	   syscalls and kills the caller with SIGSYS instead of returning
++	   ENOSYS.  The block list below was probed on a HarmonyOS PC;
++	   degrade those syscalls to ENOSYS here so that callers take their
++	   usual fallback paths instead of being killed.  Re-probe the
++	   device to update the list.  */
++	cmp	x8, #18
++	beq	99f
++	sub	w9, w8, #39
++	cmp	w9, #3
++	bls	99f
++	cmp	x8, #51
++	beq	99f
++	cmp	x8, #58
++	beq	99f
++	cmp	x8, #89
++	beq	99f
++	cmp	x8, #97
++	beq	99f
++	cmp	x8, #100
++	beq	99f
++	sub	w9, w8, #104
++	cmp	w9, #2
++	bls	99f
++	cmp	x8, #112
++	beq	99f
++	sub	w9, w8, #142
++	cmp	w9, #1
++	bls	99f
++	cmp	x8, #145
++	beq	99f
++	sub	w9, w8, #151
++	cmp	w9, #1
++	bls	99f
++	cmp	x8, #162
++	beq	99f
++	cmp	x8, #171
++	beq	99f
++	sub	w9, w8, #180
++	cmp	w9, #6
++	bls	99f
++	sub	w9, w8, #188
++	cmp	w9, #2
++	bls	99f
++	sub	w9, w8, #192
++	cmp	w9, #1
++	bls	99f
++	sub	w9, w8, #196
++	cmp	w9, #1
++	bls	99f
++	sub	w9, w8, #217
++	cmp	w9, #2
++	bls	99f
++	sub	w9, w8, #224
++	cmp	w9, #1
++	bls	99f
++	cmp	x8, #234
++	beq	99f
++	sub	w9, w8, #236
++	cmp	w9, #3
++	bls	99f
++	sub	w9, w8, #244
++	cmp	w9, #15
++	bls	99f
++	sub	w9, w8, #262
++	cmp	w9, #4
++	bls	99f
++	cmp	x8, #268
++	beq	99f
++	sub	w9, w8, #272
++	cmp	w9, #1
++	bls	99f
++	cmp	x8, #280
++	beq	99f
++	sub	w9, w8, #288
++	cmp	w9, #2
++	bls	99f
++	sub	w9, w8, #292
++	cmp	w9, #131
++	bls	99f
++	sub	w9, w8, #426
++	cmp	w9, #7
++	bls	99f
++	sub	w9, w8, #435
++	cmp	w9, #2
++	bls	99f
++	sub	w9, w8, #441
++	cmp	w9, #29
++	bls	99f
+ 	mov	x0, x1
+ 	mov	x1, x2
+ 	mov	x2, x3
+@@ -39,6 +128,7 @@
+ 	cmn	x0, #4095
+ 	b.cs	1f
+ 	RET
++99:	mov	w0, #-38	/* -ENOSYS */
+ 1:
+ 	b	SYSCALL_ERROR
+ PSEUDO_END (syscall)

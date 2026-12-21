@@ -1,0 +1,15 @@
+--- a/io/closefrom.c	2026-10-14 13:39:45.078825046 +0000
++++ b/io/closefrom.c	2026-10-14 13:39:45.262828018 +0000
+@@ -26,10 +26,8 @@
+ {
+   int l = MAX (0, lowfd);
+ 
+-  int r = __close_range (l, ~0U, 0);
+-  if (r == 0)
+-    return ;
+-
++  /* OHOS: the HongMeng kernel kills the close_range syscall with SIGSYS
++     instead of returning ENOSYS, so always take the /proc fallback.  */
+   if (!__closefrom_fallback (l, true))
+     __fortify_fail ("closefrom failed to close a file descriptor");
+ }

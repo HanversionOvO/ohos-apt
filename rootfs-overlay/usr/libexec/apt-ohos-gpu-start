@@ -1,0 +1,19 @@
+#!/bin/bash
+# Start apt-ohos hardware GPU bridge (native HarmonyOS virgl_test_server on Maleoon 916).
+# Bridges Ubuntu Mesa GALLIUM_DRIVER=virpipe via /tmp/.virgl_test -> $ROOT/tmp/.virgl_test.
+set -euo pipefail
+
+ROOT="${APT_OHOS_ROOT:-/opt/apt-ohos}"
+SERVER="$ROOT/rt/bin/virgl_test_server"
+SOCK="$ROOT/tmp/.virgl_test"
+
+if [[ ! -x "$SERVER" ]]; then
+    echo "ERROR: $SERVER not found (build with scripts/build-virgl.sh)" >&2
+    exit 1
+fi
+
+mkdir -p "$ROOT/tmp"
+rm -f "$SOCK"
+export VTEST_SHM_DIR="$ROOT/tmp"
+unset LD_LIBRARY_PATH LD_PRELOAD
+exec "$SERVER" --use-egl-surfaceless --use-gles --socket-path "$SOCK"

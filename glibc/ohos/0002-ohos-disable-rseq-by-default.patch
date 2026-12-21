@@ -1,0 +1,11 @@
+--- a/sysdeps/nptl/dl-tunables.list	2026-10-14 13:57:16.214113594 +0800
++++ b/sysdeps/nptl/dl-tunables.list	2026-10-14 13:57:38.061259755 +0800
+@@ -31,7 +31,7 @@
+       type: INT_32
+       minval: 0
+       maxval: 1
+-      default: 1
++      default: 0
+     }
+     stack_hugetlb {
+       type: INT_32

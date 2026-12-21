@@ -1,0 +1,384 @@
+#!/bin/bash
+# apt-ohos user-space systemctl service manager for HarmonyOS PC.
+#
+# - During dpkg maintainer scripts (apt install/upgrade/remove), behaves as a
+#   silent no-op (matching policy-rc.d exit 101) so package operations never hang.
+# - When invoked by the user, parses standard systemd `.service` unit files and
+#   manages background processes, PIDs (/run/apt-ohos-svc), logs (/var/log/apt-ohos-svc),
+#   and enabled units (/etc/apt-ohos/enabled-services).
+set -euo pipefail
+
+# Silent no-op during dpkg package installs/upgrades/removals
+if [[ -n "${DPKG_MAINTSCRIPT_PACKAGE:-}" || -n "${DPKG_RUNNING_VERSION:-}" ]]; then
+    exit 0
+fi
+
+STATE_DIR="/run/apt-ohos-svc"
+LOG_DIR="/var/log/apt-ohos-svc"
+ENABLED_FILE="/etc/apt-ohos/enabled-services"
+
+mkdir -p "$STATE_DIR" "$LOG_DIR" "/etc/apt-ohos"
+
+# Strip global options (--no-pager, --quiet, -q, --system, --user, --now, etc.)
+QUIET=0
+NOW=0
+ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -q|--quiet) QUIET=1; shift ;;
+        --now) NOW=1; shift ;;
+        --no-pager|--no-block|--system|--user|--full|-l|--no-legend|--plain) shift ;;
+        --root=*|--lines=*|-n)
+            [[ "$1" == "-n" ]] && shift
+            shift ;;
+        *) ARGS+=("$1"); shift ;;
+    esac
+done
+
+if [[ ${#ARGS[@]} -eq 0 ]]; then
+    CMD="list-units"
+    UNITS=()
+else
+    CMD="${ARGS[0]}"
+    UNITS=("${ARGS[@]:1}")
+fi
+
+norm_name() {
+    local u="$1"
+    u="${u%.service}"
+    printf '%s' "$u"
+}
+
+find_unit_file() {
+    local name="$1"
+    for dir in /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
+        if [[ -f "$dir/${name}.service" ]]; then
+            printf '%s' "$dir/${name}.service"
+            return 0
+        fi
+    done
+    return 1
+}
+
+strip_cmd_prefix() {
+    local c="$1"
+    while [[ "$c" =~ ^[-+!@:]+(.*)$ ]]; do
+        c="${BASH_REMATCH[1]}"
+    done
+    printf '%s' "$c"
+}
+
+parse_unit() {
+    local file="$1"
+    SVC_TYPE="simple"
+    SVC_WORKDIR=""
+    SVC_PIDFILE=""
+    SVC_EXEC_START=""
+    SVC_EXEC_STOP=""
+    SVC_EXEC_RELOAD=""
+    SVC_EXEC_PRE=()
+    SVC_ENVS=()
+    SVC_ENVFILES=()
+
+    local in_service=0
+    local line="" full=""
+    while IFS= read -r raw || [[ -n "$raw" ]]; do
+        raw="${raw%$'\r'}"
+        [[ "$raw" =~ ^[[:space:]]*([#\;]|$) ]] && continue
+        if [[ "$raw" =~ \\$ ]]; then
+            full+="${raw%\\} "
+            continue
+        fi
+        line="${full}${raw}"
+        full=""
+        if [[ "$line" =~ ^\[([^]]+)\]$ ]]; then
+            [[ "${BASH_REMATCH[1]}" == "Service" ]] && in_service=1 || in_service=0
+            continue
+        fi
+        [[ $in_service -eq 1 ]] || continue
+        local key="${line%%=*}"
+        local val="${line#*=}"
+        key="$(printf '%s' "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        val="$(printf '%s' "$val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        case "$key" in
+            Type) SVC_TYPE="$val" ;;
+            WorkingDirectory) SVC_WORKDIR="$val" ;;
+            PIDFile) SVC_PIDFILE="$val" ;;
+            Environment) SVC_ENVS+=("$val") ;;
+            EnvironmentFile) SVC_ENVFILES+=("$val") ;;
+            ExecStartPre) [[ -n "$val" ]] && SVC_EXEC_PRE+=("$val") ;;
+            ExecStart)
+                if [[ -z "$val" ]]; then SVC_EXEC_START=""
+                else SVC_EXEC_START="$val"
+                fi ;;
+            ExecStop) SVC_EXEC_STOP="$val" ;;
+            ExecReload) SVC_EXEC_RELOAD="$val" ;;
+        esac
+    done < "$file"
+}
+
+get_running_pid() {
+    local name="$1"
+    local pfile="$STATE_DIR/${name}.pid"
+    if [[ -f "$pfile" ]]; then
+        local p
+        p="$(tr -dc '0-9' < "$pfile" 2>/dev/null || true)"
+        if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
+            printf '%s' "$p"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+svc_start() {
+    local name
+    name="$(norm_name "$1")"
+    if pid="$(get_running_pid "$name")"; then
+        [[ $QUIET -eq 0 ]] && echo "$name is already active (pid $pid)"
+        return 0
+    fi
+
+    local ufile
+    if ! ufile="$(find_unit_file "$name")"; then
+        echo "Failed to start ${name}.service: Unit ${name}.service not found." >&2
+        return 1
+    fi
+
+    parse_unit "$ufile"
+    if [[ -z "$SVC_EXEC_START" ]]; then
+        echo "Failed to start ${name}.service: no ExecStart= directive in $ufile." >&2
+        return 1
+    fi
+
+    local log="$LOG_DIR/${name}.log"
+    local pfile="$STATE_DIR/${name}.pid"
+    rm -f "$pfile"
+
+    # Prepare environment subshell setup
+    local env_script=""
+    for ef in "${SVC_ENVFILES[@]}"; do
+        local optional=0
+        if [[ "$ef" == -* ]]; then optional=1; ef="${ef#-}"; fi
+        if [[ -f "$ef" ]]; then
+            env_script+="set -a; . $(printf '%q' "$ef"); set +a; "
+        elif [[ $optional -eq 0 ]]; then
+            echo "Warning: EnvironmentFile $ef not found for ${name}.service" >&2
+        fi
+    done
+    for ev in "${SVC_ENVS[@]}"; do
+        # Strip surrounding double quotes if present
+        ev="${ev#\"}"
+        ev="${ev%\"}"
+        env_script+="export $(printf '%q' "$ev"); "
+    done
+    if [[ -n "$SVC_WORKDIR" && -d "$SVC_WORKDIR" ]]; then
+        env_script+="cd $(printf '%q' "$SVC_WORKDIR"); "
+    fi
+
+    # Run ExecStartPre hooks
+    for pre in "${SVC_EXEC_PRE[@]}"; do
+        local ignore_err=0
+        [[ "$pre" == -* ]] && ignore_err=1
+        local cmd
+        cmd="$(strip_cmd_prefix "$pre")"
+        if ! /bin/bash -c "${env_script}${cmd}" >>"$log" 2>&1; then
+            if [[ $ignore_err -eq 0 ]]; then
+                echo "Failed to start ${name}.service: ExecStartPre failed ($cmd). See $log" >&2
+                tail -n 10 "$log" >&2 2>/dev/null || true
+                return 1
+            fi
+        fi
+    done
+
+    local start_cmd
+    start_cmd="$(strip_cmd_prefix "$SVC_EXEC_START")"
+    printf '=== [%s] starting %s.service (%s) ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$name" "$start_cmd" >>"$log"
+
+    if [[ "$SVC_TYPE" == "oneshot" ]]; then
+        /bin/bash -c "${env_script}${start_cmd}" >>"$log" 2>&1
+        return $?
+    fi
+
+    if [[ "$SVC_TYPE" == "forking" ]]; then
+        setsid /bin/bash -c "trap '' HUP; ${env_script}${start_cmd}" </dev/null >>"$log" 2>&1 &
+        local bpid=$!
+        local waited=0
+        if [[ -n "$SVC_PIDFILE" ]]; then
+            while [[ $waited -lt 20 ]]; do
+                if [[ -s "$SVC_PIDFILE" ]]; then
+                    local fpid
+                    fpid="$(tr -dc '0-9' < "$SVC_PIDFILE" 2>/dev/null || true)"
+                    if [[ -n "$fpid" ]] && kill -0 "$fpid" 2>/dev/null; then
+                        printf '%s\n' "$fpid" > "$pfile"
+                        printf '%s\n' "$ufile" > "$STATE_DIR/${name}.unit"
+                        [[ $QUIET -eq 0 ]] && echo "Started ${name}.service (pid $fpid)"
+                        return 0
+                    fi
+                fi
+                sleep 0.1
+                waited=$((waited + 1))
+            done
+        fi
+        if kill -0 "$bpid" 2>/dev/null; then
+            printf '%s\n' "$bpid" > "$pfile"
+            printf '%s\n' "$ufile" > "$STATE_DIR/${name}.unit"
+            [[ $QUIET -eq 0 ]] && echo "Started ${name}.service (pid $bpid)"
+            return 0
+        fi
+        echo "Failed to start ${name}.service (exited early). Log ($log):" >&2
+        tail -n 15 "$log" >&2 2>/dev/null || true
+        return 1
+    fi
+
+    # simple / exec / notify -> detach cleanly into new session so calling shell teardown never kills daemon
+    setsid /bin/bash -c "trap '' HUP; ${env_script}exec ${start_cmd}" </dev/null >>"$log" 2>&1 &
+    local pid=$!
+    sleep 0.2
+    if ! kill -0 "$pid" 2>/dev/null; then
+        echo "Failed to start ${name}.service (exited immediately). Log ($log):" >&2
+        tail -n 15 "$log" >&2 2>/dev/null || true
+        return 1
+    fi
+    printf '%s\n' "$pid" > "$pfile"
+    printf '%s\n' "$ufile" > "$STATE_DIR/${name}.unit"
+    [[ $QUIET -eq 0 ]] && echo "Started ${name}.service (pid $pid)"
+    return 0
+}
+
+svc_stop() {
+    local name
+    name="$(norm_name "$1")"
+    local pfile="$STATE_DIR/${name}.pid"
+    local pid=""
+    if pid="$(get_running_pid "$name")"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        local i=0
+        while [[ $i -lt 50 ]] && kill -0 "$pid" 2>/dev/null; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+        rm -f "$pfile"
+        [[ $QUIET -eq 0 ]] && echo "Stopped ${name}.service (pid $pid)"
+        return 0
+    fi
+    rm -f "$pfile"
+    [[ $QUIET -eq 0 ]] && echo "${name}.service is not running"
+    return 0
+}
+
+svc_reload() {
+    local name
+    name="$(norm_name "$1")"
+    local pid
+    if ! pid="$(get_running_pid "$name")"; then
+        echo "${name}.service is not active" >&2
+        return 1
+    fi
+    if ufile="$(find_unit_file "$name")"; then
+        parse_unit "$ufile"
+        if [[ -n "$SVC_EXEC_RELOAD" ]]; then
+            local cmd
+            cmd="$(strip_cmd_prefix "$SVC_EXEC_RELOAD")"
+            cmd="${cmd//\$MAINPID/$pid}"
+            /bin/bash -c "$cmd"
+            return $?
+        fi
+    fi
+    kill -HUP "$pid" 2>/dev/null || true
+    return 0
+}
+
+svc_status() {
+    local name
+    name="$(norm_name "$1")"
+    local ufile="(not found)"
+    ufile="$(find_unit_file "$name" 2>/dev/null || echo '(not found)')"
+    local log="$LOG_DIR/${name}.log"
+    if pid="$(get_running_pid "$name")"; then
+        echo "● ${name}.service"
+        echo "     Loaded: loaded ($ufile)"
+        echo "     Active: active (running)"
+        echo "   Main PID: $pid"
+        echo "        Log: $log"
+        if [[ -f "$log" ]]; then
+            echo ""
+            tail -n 5 "$log"
+        fi
+        return 0
+    else
+        echo "○ ${name}.service"
+        echo "     Loaded: loaded ($ufile)"
+        echo "     Active: inactive (dead)"
+        return 3
+    fi
+}
+
+case "$CMD" in
+    start)
+        for u in "${UNITS[@]}"; do svc_start "$u"; done ;;
+    stop)
+        for u in "${UNITS[@]}"; do svc_stop "$u"; done ;;
+    restart|reload-or-restart|try-restart|condrestart)
+        for u in "${UNITS[@]}"; do svc_stop "$u"; svc_start "$u"; done ;;
+    reload|try-reload-or-restart)
+        for u in "${UNITS[@]}"; do svc_reload "$u"; done ;;
+    status)
+        rc=0
+        for u in "${UNITS[@]}"; do svc_status "$u" || rc=$?; done
+        exit $rc ;;
+    is-active)
+        u="$(norm_name "${UNITS[0]:-}")"
+        if get_running_pid "$u" >/dev/null; then
+            [[ $QUIET -eq 0 ]] && echo "active"
+            exit 0
+        else
+            [[ $QUIET -eq 0 ]] && echo "inactive"
+            exit 3
+        fi ;;
+    enable)
+        touch "$ENABLED_FILE"
+        for u in "${UNITS[@]}"; do
+            n="$(norm_name "$u")"
+            grep -qx "$n" "$ENABLED_FILE" 2>/dev/null || echo "$n" >> "$ENABLED_FILE"
+            [[ $NOW -eq 1 ]] && svc_start "$n"
+        done ;;
+    disable)
+        touch "$ENABLED_FILE"
+        for u in "${UNITS[@]}"; do
+            n="$(norm_name "$u")"
+            [[ $NOW -eq 1 ]] && svc_stop "$n"
+            grep -vx "$n" "$ENABLED_FILE" > "${ENABLED_FILE}.tmp" 2>/dev/null || true
+            mv -f "${ENABLED_FILE}.tmp" "$ENABLED_FILE"
+        done ;;
+    is-enabled)
+        u="$(norm_name "${UNITS[0]:-}")"
+        if [[ -f "$ENABLED_FILE" ]] && grep -qx "$u" "$ENABLED_FILE" 2>/dev/null; then
+            [[ $QUIET -eq 0 ]] && echo "enabled"
+            exit 0
+        fi
+        [[ $QUIET -eq 0 ]] && echo "disabled"
+        exit 1 ;;
+    list-units)
+        printf '%-28s %-10s %-10s %s\n' "UNIT" "ACTIVE" "PID" "LOG"
+        shopt -s nullglob
+        for pf in "$STATE_DIR"/*.pid; do
+            n="$(basename "$pf" .pid)"
+            if p="$(get_running_pid "$n")"; then
+                printf '%-28s %-10s %-10s %s\n' "${n}.service" "active" "$p" "$LOG_DIR/${n}.log"
+            fi
+        done ;;
+    cat)
+        u="$(norm_name "${UNITS[0]:-}")"
+        ufile="$(find_unit_file "$u")" && cat "$ufile" ;;
+    daemon-reload|daemon-reexec|reset-failed|mask|unmask|preset)
+        exit 0 ;;
+    --version)
+        echo "systemd 255 (apt-ohos user-space service manager)" ;;
+    *)
+        echo "systemctl (apt-ohos): unsupported command '$CMD'" >&2
+        exit 1 ;;
+esac

@@ -1,0 +1,42 @@
+#!/bin/sh
+# apt-ohos transparent sudo wrapper.
+# Inside apt-ohos, processes already run with virtualized UID/GID 0, so commands
+# copied from standard Linux instructions (`sudo apt install ...`, `sudo -E ...`)
+# work out of the box without needing a setuid root binary.
+set -eu
+
+want_shell=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --) shift; break ;;
+        -i|--login|-s|--shell) want_shell=1; shift ;;
+        -E|-H|-n|-S|-k|-K|-b|-P|-v|-A|--preserve-env|--preserve-env=*|--non-interactive|--set-home|--reset-timestamp)
+            shift ;;
+        -u|-g|-p|-C|-c|-D|-h|-r|-t|-U|--user|--group|--prompt|--close-from|--chdir)
+            shift
+            [ "$#" -gt 0 ] && shift ;;
+        -u*|-g*|-p*|-C*|--user=*|--group=*|--prompt=*|--chdir=*)
+            shift ;;
+        -*)
+            shift ;;
+        *=*)
+            export "$1"
+            shift ;;
+        *)
+            break ;;
+    esac
+done
+
+if [ "$#" -eq 0 ]; then
+    if [ "$want_shell" -eq 1 ]; then
+        exec /bin/bash -i
+    fi
+    echo "usage: sudo [options] command [args...]" >&2
+    exit 1
+fi
+
+if [ "$want_shell" -eq 1 ]; then
+    exec /bin/bash -c "$*"
+fi
+
+exec "$@"

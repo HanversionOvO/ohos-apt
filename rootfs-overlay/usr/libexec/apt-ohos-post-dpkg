@@ -1,0 +1,153 @@
+#!/bin/sh
+# apt-ohos post-dpkg maintenance hook (invoked via DPkg::Post-Invoke & deploy.sh).
+# 1. Keeps /usr/lib/aarch64-linux-gnu/<glibc-core> & /usr/lib/ld-linux-aarch64.so.1
+#    symlinked to $ROOT/rt/lib/* even after upstream libc6 security upgrades.
+# 2. Auto-wraps installed native linkers (ld.bfd, ld.gold, lld, mold) & strip via
+#    dpkg-divert so gcc/g++/clang/make/cmake outputs automatically get the apt-ohos
+#    PT_INTERP and HarmonyOS self-signature and survive apt upgrades.
+set -eu
+
+APT_OHOS_BIN="/usr/libexec/apt-ohos"
+[ -x "$APT_OHOS_BIN" ] || exit 0
+
+ROOT="$("$APT_OHOS_BIN" info | sed -n 's/^root=//p')"
+[ -n "$ROOT" ] || exit 0
+
+# --- 1. Protect patched glibc runtime symlinks ---
+need_ldconfig=0
+MULTIARCH_LIB="/usr/lib/aarch64-linux-gnu"
+if [ -d "$ROOT/rt/lib" ] && [ -d "$MULTIARCH_LIB" ]; then
+    for lib in \
+        ld-linux-aarch64.so.1 \
+        libc.so.6 \
+        libm.so.6 \
+        libdl.so.2 \
+        libpthread.so.0 \
+        librt.so.1 \
+        libresolv.so.2 \
+        libanl.so.1 \
+        libBrokenLocale.so.1 \
+        libnsl.so.1 \
+        libutil.so.1 \
+        libmvec.so.1 \
+        libnss_compat.so.2 \
+        libnss_dns.so.2 \
+        libnss_files.so.2 \
+        libnss_hesiod.so.2; do
+        [ -e "$ROOT/rt/lib/$lib" ] || continue
+        want="../../../rt/lib/$lib"
+        cur="$(readlink "$MULTIARCH_LIB/$lib" 2>/dev/null || true)"
+        if [ "$cur" != "$want" ]; then
+            rm -f "$MULTIARCH_LIB/$lib"
+            ln -s "$want" "$MULTIARCH_LIB/$lib"
+            need_ldconfig=1
+        fi
+    done
+fi
+
+if [ -e "$ROOT/rt/lib/ld-linux-aarch64.so.1" ] && [ -d "/usr/lib" ]; then
+    want="../../rt/lib/ld-linux-aarch64.so.1"
+    cur="$(readlink "/usr/lib/ld-linux-aarch64.so.1" 2>/dev/null || true)"
+    if [ "$cur" != "$want" ]; then
+        rm -f "/usr/lib/ld-linux-aarch64.so.1"
+        ln -s "$want" "/usr/lib/ld-linux-aarch64.so.1"
+        need_ldconfig=1
+    fi
+fi
+
+if [ "$need_ldconfig" -eq 1 ] && [ -x "$ROOT/rt/sbin/ldconfig" ]; then
+    "$ROOT/rt/sbin/ldconfig" 2>/dev/null || true
+fi
+
+# --- 1b. Protect apt-ohos user-space systemctl against upstream systemd package ---
+if [ -x "/usr/libexec/apt-ohos-systemctl" ]; then
+    sctl_real="/usr/bin/systemctl.distrib"
+    sctl_true="$(dpkg-divert --truename /usr/bin/systemctl 2>/dev/null || printf '%s' "/usr/bin/systemctl")"
+    if [ "$sctl_true" != "$sctl_real" ]; then
+        dpkg-divert --quiet --local --rename --divert "$sctl_real" --add /usr/bin/systemctl 2>/dev/null || true
+    fi
+    if [ -f "/usr/bin/systemctl" ] && ! grep -q "apt-ohos user-space systemctl" "/usr/bin/systemctl" 2>/dev/null; then
+        mv -f "/usr/bin/systemctl" "$sctl_real" 2>/dev/null || true
+    fi
+    if [ ! -x "/usr/bin/systemctl" ] || ! grep -q "apt-ohos user-space systemctl" "/usr/bin/systemctl" 2>/dev/null; then
+        cp -f "/usr/libexec/apt-ohos-systemctl" "/usr/bin/systemctl"
+        chmod 0755 "/usr/bin/systemctl"
+    fi
+fi
+
+# --- 2. Auto-wrap native linkers & strip via dpkg-divert ---
+write_wrapper() {
+    target="$1"
+    mode="$2"
+    real_path="$3"
+    tmp="${target}.apt-ohos-wrap.$$"
+    cat > "$tmp" <<EOF
+#!${ROOT}/usr/libexec/apt-ohos ${mode}
+real=${real_path}
+EOF
+    chmod 0755 "$tmp"
+    mv -f "$tmp" "$target"
+}
+
+is_our_wrapper() {
+    file="$1"
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    magic="$(dd if="$file" bs=2 count=1 2>/dev/null || true)"
+    [ "$magic" = "#!" ] || return 1
+    first_line="$(sed -n '1p' "$file" 2>/dev/null || true)"
+    case "$first_line" in
+        "#!${ROOT}/usr/libexec/apt-ohos "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+ensure_wrapped() {
+    target="$1"
+    mode="$2"
+    real_path="${target}.apt-ohos-real"
+    truename="$(dpkg-divert --truename "$target" 2>/dev/null || printf '%s' "$target")"
+
+    # Clean up diversion if the underlying package was uninstalled
+    if [ "$truename" = "$real_path" ] && [ ! -e "$real_path" ]; then
+        if is_our_wrapper "$target"; then
+            rm -f "$target"
+        fi
+        dpkg-divert --quiet --local --remove "$target" 2>/dev/null || true
+        return 0
+    fi
+
+    # Wrap newly installed real binary
+    if [ -f "$target" ] && [ ! -L "$target" ] && ! is_our_wrapper "$target"; then
+        if [ "$truename" != "$real_path" ]; then
+            dpkg-divert --quiet --local --rename --divert "$real_path" --add "$target"
+        else
+            mv -f "$target" "$real_path"
+        fi
+        write_wrapper "$target" "$mode" "$real_path"
+        return 0
+    fi
+
+    # Ensure wrapper exists if already diverted
+    if [ "$truename" = "$real_path" ] && [ -e "$real_path" ]; then
+        if ! is_our_wrapper "$target"; then
+            write_wrapper "$target" "$mode" "$real_path"
+        fi
+    fi
+}
+
+ensure_wrapped "/usr/bin/aarch64-linux-gnu-ld.bfd"  "ld-wrap"
+ensure_wrapped "/usr/bin/aarch64-linux-gnu-ld.gold" "ld-wrap"
+ensure_wrapped "/usr/bin/mold"                      "ld-wrap"
+ensure_wrapped "/usr/bin/aarch64-linux-gnu-strip"   "strip-wrap"
+
+# Wrap any installed LLVM lld binaries (/usr/lib/llvm-*/bin/lld)
+for lld_bin in /usr/lib/llvm-*/bin/lld /usr/lib/llvm-*/bin/lld.apt-ohos-real; do
+    [ -e "$lld_bin" ] || continue
+    case "$lld_bin" in
+        *.apt-ohos-real) base="${lld_bin%.apt-ohos-real}" ;;
+        *)               base="$lld_bin" ;;
+    esac
+    ensure_wrapped "$base" "ld-wrap"
+done
+
+exit 0

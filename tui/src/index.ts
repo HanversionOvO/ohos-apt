@@ -1,0 +1,1567 @@
+#!/usr/bin/env bun
+// apt-ohos Fullscreen Interactive TUI & CLI Entrypoint
+// Compiled natively for HarmonyOS ARM64 via `bun build --compile` + `selfsign`.
+
+import {
+  ANSI,
+  C,
+  badge,
+  box,
+  padCenter,
+  padRight,
+  progressBar,
+  renderScreen,
+  sideBySide,
+  termSize,
+  truncate,
+} from "./ansi";
+import {
+  AuthStatus,
+  EngineEvent,
+  MIRROR_PRESETS,
+  SystemStatus,
+  defaultBinDir,
+  defaultRoot,
+  findCoreBinary,
+  findEngineBinary,
+  hostEnv,
+  queryAuth,
+  queryStatus,
+  runEngineStream,
+  ubuntuEnv,
+} from "./engine";
+
+const VERSION = "1.0.0";
+const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+const CORE_PASSTHROUGH = new Set([
+  "relocate",
+  "sign",
+  "translate",
+  "info",
+  "ld-wrap",
+  "strip-wrap",
+]);
+
+function parseKeyTokens(raw: string): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < raw.length) {
+    if (raw[i] === "\x1b") {
+      const m = raw.slice(i).match(/^\x1b(?:\[[0-9;?]*[A-Za-z~]|O[A-Za-z])/);
+      if (m) {
+        out.push(m[0]);
+        i += m[0].length;
+        continue;
+      }
+      out.push("\x1b");
+      i += 1;
+      continue;
+    }
+    const cp = raw.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    out.push(ch);
+    i += ch.length;
+  }
+  return out;
+}
+
+// ============================================================================
+// Non-interactive CLI & Passthrough Handling
+// ============================================================================
+
+function printCliHelp(): void {
+  console.log(`apt-ohos v${VERSION} — HarmonyOS PC Native Ubuntu 24.04 ARM64 APT & GPU GUI Runtime
+
+用法:
+  apt-ohos                     启动全屏交互式 TUI（未安装时进入安装向导，已安装时进入管理控制台）
+  apt-ohos install [选项]      非交互或交互式安装
+    --yes                      跳过交互界面直接安装
+    --root <dir>               安装路径（默认 /opt/apt-ohos）
+    --mirror <url>             Ubuntu APT 镜像源
+    --with-gui                 同时安装 Linux GUI + Maleoon 916 GPU 与自动签装 HAP（默认不启用）
+    --skip-hap                 安装 GUI 但跳过 HAP 签装
+    --dist-dir <dir>           本地 Release 制品目录
+    --release-base <url>       自定义 GitHub Release 下载基址
+  apt-ohos gui-install         单独安装 Linux GUI + GPU 与自动签装 HAP
+  apt-ohos status              输出当前环境 JSON 状态
+  apt-ohos repair              重新校验/签名 Rootfs 并刷新环境变量
+  apt-ohos uninstall [选项]    卸载 apt-ohos（--yes 跳过确认，--remove-hap 同时卸载 HAP）
+  apt-ohos shell               直接进入 Ubuntu 24.04 交互终端
+  apt-ohos --version           显示版本号
+
+底层工具透传（兼容 dpkg 钩子）:
+  apt-ohos relocate|sign|translate|info|ld-wrap|strip-wrap ...`);
+}
+
+async function handleNonInteractive(argv: string[]): Promise<boolean> {
+  if (argv.length === 0) return false;
+  const sub = argv[0];
+  const rest = argv.slice(1);
+
+  if (sub === "-h" || sub === "--help" || sub === "help") {
+    printCliHelp();
+    process.exit(0);
+  }
+  if (sub === "-v" || sub === "--version" || sub === "version") {
+    console.log(`apt-ohos ${VERSION} (Bun ${Bun.version} / HarmonyOS ARM64)`);
+    process.exit(0);
+  }
+
+  // Transparently forward low-level ELF/relocate/sign commands to native C core
+  if (CORE_PASSTHROUGH.has(sub)) {
+    const core = findCoreBinary();
+    if (!core) {
+      console.error("ERROR: 未找到 /opt/apt-ohos/usr/libexec/apt-ohos 核心程序，请先安装 apt-ohos。");
+      process.exit(1);
+    }
+    const proc = Bun.spawn([core, ...argv], {
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+      env: hostEnv(),
+    });
+    process.exit(await proc.exited);
+  }
+
+  if (sub === "tui" || sub === "manage") {
+    return false;
+  }
+
+  if (sub === "status") {
+    const st = await queryStatus(defaultRoot());
+    console.log(JSON.stringify(st, null, 2));
+    process.exit(0);
+  }
+
+  if (sub === "shell") {
+    const root = defaultRoot();
+    const shellBin = `${root}/usr/local/bin/apt-ohos-shell`;
+    const proc = Bun.spawn([shellBin, ...rest], {
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+      env: ubuntuEnv(root),
+    });
+    process.exit(await proc.exited);
+  }
+
+  if (sub === "install") {
+    if (!rest.includes("--yes") && process.stdin.isTTY && process.stdout.isTTY) {
+      return false; // launch TUI wizard
+    }
+    const engineArgs = ["install", ...rest.filter((a) => a !== "--yes")];
+    const engine = findEngineBinary();
+    const proc = Bun.spawn([engine, ...engineArgs], {
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+      env: hostEnv(),
+    });
+    process.exit(await proc.exited);
+  }
+
+  if (sub === "gui-install" || sub === "repair" || sub === "hap-sign-install" || sub === "service" || sub === "set-mirror" || sub === "configure-env") {
+    const engine = findEngineBinary();
+    const proc = Bun.spawn([engine, ...argv], {
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+      env: hostEnv(),
+    });
+    process.exit(await proc.exited);
+  }
+
+  if (sub === "uninstall") {
+    const engine = findEngineBinary();
+    const engineArgs = ["uninstall", ...rest.filter((a) => a !== "--yes")];
+    const proc = Bun.spawn([engine, ...engineArgs], {
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+      env: hostEnv(),
+    });
+    process.exit(await proc.exited);
+  }
+
+  console.error(`未知命令: ${sub}`);
+  printCliHelp();
+  process.exit(2);
+}
+
+// ============================================================================
+// Fullscreen TUI State Machine
+// ============================================================================
+
+type Screen =
+  | "loading"
+  | "wizard"
+  | "huawei-auth"
+  | "progress"
+  | "done"
+  | "dashboard"
+  | "gui-panel"
+  | "mirror-picker"
+  | "confirm-uninstall";
+
+interface StepItem {
+  index: number;
+  total: number;
+  id: string;
+  label: string;
+  state: "pending" | "running" | "done" | "error" | "skip";
+}
+
+interface AppState {
+  screen: Screen;
+  status: SystemStatus | null;
+  auth: AuthStatus | null;
+  // Install wizard fields
+  installRoot: string;
+  mirrorIdx: number;
+  withGui: boolean; // MUST default to false per user requirement!
+  wizardCursor: number;
+  editingRoot: boolean;
+  // Huawei auth guide return intent
+  authReturnTarget: "wizard-install" | "gui-panel-install" | "dashboard";
+  authNotice: string;
+  // Progress screen
+  taskTitle: string;
+  steps: StepItem[];
+  percent: number;
+  detail: string;
+  logs: string[];
+  logScrollOffset: number; // 0 = follow tail
+  spinnerTick: number;
+  startedAt: number;
+  taskRunning: boolean;
+  taskResult: { ok: boolean; message: string } | null;
+  // Dashboard & sub-screens
+  dashCursor: number;
+  guiCursor: number;
+  mirrorCursor: number;
+  uninstallRemoveHap: boolean;
+  uninstallCursor: number;
+  toast: { text: string; tone: "ok" | "warn" | "err" | "info" } | null;
+  // Optional overrides from CLI flags
+  distDir?: string;
+  releaseBase?: string;
+}
+
+class FullscreenTui {
+  private state: AppState;
+  private spinnerTimer: ReturnType<typeof setInterval> | null = null;
+  private isSuspended = false;
+  private rawKeyListener: ((chunk: Buffer) => void) | null = null;
+
+  constructor(initialOverrides?: { root?: string; distDir?: string; releaseBase?: string; forceWizard?: boolean }) {
+    this.state = {
+      screen: "loading",
+      status: null,
+      auth: null,
+      installRoot: initialOverrides?.root || defaultRoot(),
+      mirrorIdx: 0,
+      withGui: false, // 默认不勾选 Linux GUI!
+      wizardCursor: 0,
+      editingRoot: false,
+      authReturnTarget: "wizard-install",
+      authNotice: "",
+      taskTitle: "",
+      steps: [],
+      percent: 0,
+      detail: "",
+      logs: [],
+      logScrollOffset: 0,
+      spinnerTick: 0,
+      startedAt: 0,
+      taskRunning: false,
+      taskResult: null,
+      dashCursor: 0,
+      guiCursor: 0,
+      mirrorCursor: 0,
+      uninstallRemoveHap: false,
+      uninstallCursor: 1,
+      toast: null,
+      distDir: initialOverrides?.distDir || process.env.APT_OHOS_LOCAL_DIST,
+      releaseBase: initialOverrides?.releaseBase || process.env.APT_OHOS_RELEASE_BASE,
+    };
+  }
+
+  async start(forceWizard = false): Promise<void> {
+    this.enterAltScreen();
+    this.startSpinner();
+
+    process.on("SIGWINCH", () => {
+      if (!this.isSuspended) this.render();
+    });
+    process.on("SIGINT", () => this.quit(0));
+    process.on("SIGTERM", () => this.quit(0));
+
+    this.render();
+    await this.refreshStatus();
+
+    if (forceWizard || !this.state.status?.installed) {
+      this.state.screen = "wizard";
+    } else {
+      this.state.screen = "dashboard";
+    }
+    this.render();
+  }
+
+  private enterAltScreen(): void {
+    process.stdout.write(ANSI.altScreenOn + ANSI.cursorHide + ANSI.clearScreen);
+    if (process.stdin.isTTY) {
+      process.stdin.setRawMode(true);
+    }
+    process.stdin.resume();
+    if (!this.rawKeyListener) {
+      this.rawKeyListener = (buf: Buffer) => {
+        if (!this.isSuspended) {
+          for (const tok of parseKeyTokens(buf.toString("utf8"))) {
+            if (this.isSuspended) break;
+            this.onInput(tok);
+          }
+        }
+      };
+      process.stdin.on("data", this.rawKeyListener);
+    }
+  }
+
+  private leaveAltScreen(): void {
+    if (process.stdin.isTTY) {
+      try {
+        process.stdin.setRawMode(false);
+      } catch {}
+    }
+    process.stdout.write(ANSI.reset + ANSI.cursorShow + ANSI.altScreenOff);
+  }
+
+  private startSpinner(): void {
+    if (this.spinnerTimer) clearInterval(this.spinnerTimer);
+    this.spinnerTimer = setInterval(() => {
+      if (this.isSuspended) return;
+      if (this.state.screen === "loading" || (this.state.screen === "progress" && this.state.taskRunning)) {
+        this.state.spinnerTick = (this.state.spinnerTick + 1) % SPINNER.length;
+        this.render();
+      }
+    }, 90);
+  }
+
+  private quit(code = 0): void {
+    if (this.spinnerTimer) clearInterval(this.spinnerTimer);
+    this.leaveAltScreen();
+    process.exit(code);
+  }
+
+  private async runInteractiveSubprocess(
+    cmd: string[],
+    env: Record<string, string>,
+    banner?: string,
+    pauseOnExit = false
+  ): Promise<number> {
+    this.isSuspended = true;
+    if (this.rawKeyListener) {
+      process.stdin.off("data", this.rawKeyListener);
+    }
+    if (process.stdin.isTTY) {
+      try {
+        process.stdin.setRawMode(false);
+      } catch {}
+    }
+    process.stdout.write(ANSI.reset + ANSI.cursorShow + ANSI.altScreenOff);
+    if (banner) {
+      console.log(`\n${C.brand}${C.bold}${banner}${C.reset}\n`);
+    }
+
+    const proc = Bun.spawn(cmd, {
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+      env,
+    });
+    const code = await proc.exited;
+
+    if (pauseOnExit) {
+      console.log(`\n${C.subtext}按 Enter 键返回 apt-ohos 控制台...${C.reset}`);
+      await new Promise<void>((resolve) => {
+        const onData = () => {
+          process.stdin.off("data", onData);
+          resolve();
+        };
+        process.stdin.once("data", onData);
+      });
+    }
+
+    process.stdout.write(ANSI.altScreenOn + ANSI.cursorHide + ANSI.clearScreen);
+    if (process.stdin.isTTY) {
+      try {
+        process.stdin.setRawMode(true);
+      } catch {}
+    }
+    process.stdin.resume();
+    if (this.rawKeyListener) {
+      process.stdin.on("data", this.rawKeyListener);
+    }
+    this.isSuspended = false;
+    return code;
+  }
+
+  private async refreshStatus(): Promise<void> {
+    const [st, au] = await Promise.all([
+      queryStatus(this.state.installRoot),
+      queryAuth(),
+    ]);
+    this.state.status = st;
+    this.state.auth = au;
+    if (st.mirror) {
+      const idx = MIRROR_PRESETS.findIndex((m) => m.url === st.mirror);
+      if (idx >= 0) {
+        this.state.mirrorIdx = idx;
+        this.state.mirrorCursor = idx;
+      }
+    }
+  }
+
+  // ==========================================================================
+  // Input Dispatcher
+  // ==========================================================================
+
+  private onInput(seq: string): void {
+    // Ctrl-C always exits cleanly
+    if (seq === "\x03") {
+      this.quit(0);
+      return;
+    }
+
+    if (this.state.screen === "loading") return;
+
+    // Text editing mode for install root path
+    if (this.state.screen === "wizard" && this.state.editingRoot) {
+      if (seq === "\r" || seq === "\n" || seq === "\x1b") {
+        this.state.editingRoot = false;
+        if (!this.state.installRoot.startsWith("/")) {
+          this.state.installRoot = defaultRoot();
+        }
+        this.render();
+        return;
+      }
+      if (seq === "\x7f" || seq === "\b") {
+        this.state.installRoot = this.state.installRoot.slice(0, -1);
+        this.render();
+        return;
+      }
+      if (seq.length === 1 && seq >= " " && seq <= "~") {
+        this.state.installRoot += seq;
+        this.render();
+      }
+      return;
+    }
+
+    switch (this.state.screen) {
+      case "wizard":
+        this.handleWizardKey(seq);
+        break;
+      case "huawei-auth":
+        this.handleHuaweiAuthKey(seq);
+        break;
+      case "progress":
+        this.handleProgressKey(seq);
+        break;
+      case "done":
+        this.handleDoneKey(seq);
+        break;
+      case "dashboard":
+        this.handleDashboardKey(seq);
+        break;
+      case "gui-panel":
+        this.handleGuiPanelKey(seq);
+        break;
+      case "mirror-picker":
+        this.handleMirrorPickerKey(seq);
+        break;
+      case "confirm-uninstall":
+        this.handleUninstallConfirmKey(seq);
+        break;
+    }
+  }
+
+  private handleWizardKey(seq: string): void {
+    const items = 4; // 0: root, 1: mirror, 2: withGui, 3: Start Install
+    if (seq === "q" || seq === "Q") {
+      if (this.state.status?.installed) {
+        this.state.screen = "dashboard";
+        this.render();
+      } else {
+        this.quit(0);
+      }
+      return;
+    }
+    if (seq === "\x1b[A" || seq === "k") {
+      this.state.wizardCursor = (this.state.wizardCursor + items - 1) % items;
+      this.render();
+      return;
+    }
+    if (seq === "\x1b[B" || seq === "j" || seq === "\t") {
+      this.state.wizardCursor = (this.state.wizardCursor + 1) % items;
+      this.render();
+      return;
+    }
+    if (this.state.wizardCursor === 1 && (seq === "\x1b[C" || seq === "l" || seq === " ")) {
+      this.state.mirrorIdx = (this.state.mirrorIdx + 1) % MIRROR_PRESETS.length;
+      this.render();
+      return;
+    }
+    if (this.state.wizardCursor === 1 && (seq === "\x1b[D" || seq === "h")) {
+      this.state.mirrorIdx = (this.state.mirrorIdx + MIRROR_PRESETS.length - 1) % MIRROR_PRESETS.length;
+      this.render();
+      return;
+    }
+    if (this.state.wizardCursor === 2 && (seq === " " || seq === "\x1b[C" || seq === "\x1b[D" || seq === "\r" || seq === "\n")) {
+      this.state.withGui = !this.state.withGui;
+      this.render();
+      return;
+    }
+    if (seq === "\r" || seq === "\n") {
+      if (this.state.wizardCursor === 0) {
+        this.state.editingRoot = true;
+        this.render();
+      } else if (this.state.wizardCursor === 1) {
+        this.state.mirrorIdx = (this.state.mirrorIdx + 1) % MIRROR_PRESETS.length;
+        this.render();
+      } else if (this.state.wizardCursor === 3) {
+        void this.beginWizardInstall();
+      }
+    }
+  }
+
+  private async beginWizardInstall(): Promise<void> {
+    if (this.state.withGui) {
+      this.state.auth = await queryAuth();
+      if (!this.state.auth.loggedIn) {
+        this.state.authReturnTarget = "wizard-install";
+        this.state.authNotice = "您已勾选 Linux GUI 桌面，需要登录华为开发者账号以自动申请调试证书并签装显示容器 HAP。";
+        this.state.screen = "huawei-auth";
+        this.render();
+        return;
+      }
+    }
+    void this.executeInstall(false);
+  }
+
+  private handleHuaweiAuthKey(seq: string): void {
+    if (seq === "\x1b" || seq === "q" || seq === "Q") {
+      this.state.screen = this.state.authReturnTarget === "wizard-install"
+        ? "wizard"
+        : this.state.authReturnTarget === "gui-panel-install"
+          ? "gui-panel"
+          : "dashboard";
+      this.render();
+      return;
+    }
+    if (seq === "\r" || seq === "\n") {
+      void this.triggerHuaweiLogin();
+      return;
+    }
+    if (seq === "r" || seq === "R") {
+      void (async () => {
+        this.state.auth = await queryAuth();
+        if (this.state.auth.loggedIn) {
+          this.state.authNotice = `检测到华为账号已登录: ${this.state.auth.user}！按 C 继续，或按 Enter 重新登录。`;
+          if (this.state.authReturnTarget === "wizard-install") {
+            void this.executeInstall(false);
+            return;
+          }
+          if (this.state.authReturnTarget === "gui-panel-install") {
+            void this.executeGuiInstall(false);
+            return;
+          }
+        } else {
+          this.state.authNotice = "仍未检测到已登录的华为账号，请按 Enter 执行登录。";
+        }
+        this.render();
+      })();
+      return;
+    }
+    if (seq === "s" || seq === "S") {
+      if (this.state.authReturnTarget === "wizard-install") {
+        void this.executeInstall(true);
+      } else if (this.state.authReturnTarget === "gui-panel-install") {
+        void this.executeGuiInstall(true);
+      }
+      return;
+    }
+    if ((seq === "c" || seq === "C") && this.state.auth?.loggedIn) {
+      if (this.state.authReturnTarget === "wizard-install") {
+        void this.executeInstall(false);
+      } else if (this.state.authReturnTarget === "gui-panel-install") {
+        void this.executeGuiInstall(false);
+      } else {
+        this.state.screen = "dashboard";
+        this.render();
+      }
+    }
+  }
+
+  private async triggerHuaweiLogin(): Promise<void> {
+    await this.runInteractiveSubprocess(
+      ["devecocli", "auth", "login"],
+      hostEnv(),
+      "==> 正在启动华为开发者账号登录 (devecocli auth login)...\n    请在弹出的浏览器页面完成授权后返回本终端。",
+      false
+    );
+    this.state.auth = await queryAuth();
+    await this.refreshStatus();
+    if (this.state.auth.loggedIn) {
+      if (this.state.authReturnTarget === "wizard-install") {
+        void this.executeInstall(false);
+        return;
+      }
+      if (this.state.authReturnTarget === "gui-panel-install") {
+        void this.executeGuiInstall(false);
+        return;
+      }
+      this.state.toast = { text: `华为账号登录成功: ${this.state.auth.user}`, tone: "ok" };
+      this.state.screen = "dashboard";
+    } else {
+      this.state.authNotice = "登录尚未完成或被取消，可按 Enter 重试，或按 S 跳过 HAP 签装。";
+    }
+    this.render();
+  }
+
+  private handleProgressKey(seq: string): void {
+    if (seq === "\x1b[A" || seq === "k") {
+      this.state.logScrollOffset = Math.min(Math.max(0, this.state.logs.length - 5), this.state.logScrollOffset + 1);
+      this.render();
+      return;
+    }
+    if (seq === "\x1b[B" || seq === "j") {
+      this.state.logScrollOffset = Math.max(0, this.state.logScrollOffset - 1);
+      this.render();
+      return;
+    }
+    if (!this.state.taskRunning && (seq === "\r" || seq === "\n" || seq === " ")) {
+      this.state.screen = "done";
+      this.render();
+    }
+  }
+
+  private handleDoneKey(seq: string): void {
+    if (seq === "q" || seq === "Q") {
+      this.quit(this.state.taskResult?.ok ? 0 : 1);
+      return;
+    }
+    if (seq === "s" || seq === "S") {
+      if (this.state.status?.installed) {
+        void this.launchUbuntuShell();
+      }
+      return;
+    }
+    if (seq === "\r" || seq === "\n" || seq === "\x1b") {
+      if (this.state.status?.installed) {
+        this.state.screen = "dashboard";
+      } else {
+        this.state.screen = "wizard";
+      }
+      this.render();
+    }
+  }
+
+  private readonly dashItems = [
+    { key: "1", icon: "❯_", title: "进入 Ubuntu 24.04 交互终端 (apt-ohos-shell)", desc: "启动完整 Linux Bash 环境，支持所有 apt 软件包" },
+    { key: "2", icon: "↻ ", title: "更新软件源并升级已安装包 (apt update && upgrade)", desc: "同步 Ubuntu 24.04 ARM64 仓库索引并更新软件" },
+    { key: "3", icon: "▣ ", title: "Linux GUI 桌面、Maleoon 916 GPU 与 HAP 管理", desc: "安装/启停 GPU 桥接、无缝 X11 桌面、自动签装 HAP" },
+    { key: "4", icon: "⇄ ", title: "切换 Ubuntu APT 镜像源", desc: "在清华 TUNA / 中科大 / 阿里云 / 华为云 / 官方源间切换" },
+    { key: "5", icon: "⚙ ", title: "刷新 Shell 环境变量 (~/.zshrc)", desc: "自动写入 PATH、env.sh、TLS 证书与 HiDPI 环境变量" },
+    { key: "6", icon: "✦ ", title: "系统完整性检查与一键修复", desc: "重新执行 ELF 重定位自签名、ldconfig 与编译器包装校验" },
+    { key: "7", icon: "★ ", title: "华为开发者账号登录与设备状态", desc: "管理 HAP 自动签名所需的华为账号授权与 HDC 设备连接" },
+    { key: "8", icon: "⟳ ", title: "重新安装 / 覆盖部署 apt-ohos", desc: "打开安装向导重新部署全新 Ubuntu 24.04 Rootfs" },
+    { key: "9", icon: "✕ ", title: "卸载 apt-ohos", desc: "停止后台服务、清理环境变量、删除 Rootfs（可选卸载 HAP）" },
+    { key: "q", icon: "⏻ ", title: "退出控制台", desc: "返回 HarmonyOS 终端" },
+  ];
+
+  private handleDashboardKey(seq: string): void {
+    const n = this.dashItems.length;
+    if (seq === "q" || seq === "Q") {
+      this.quit(0);
+      return;
+    }
+    if (seq === "r" || seq === "R") {
+      this.state.toast = { text: "正在刷新系统状态...", tone: "info" };
+      this.render();
+      void (async () => {
+        await this.refreshStatus();
+        this.state.toast = { text: "状态已刷新", tone: "ok" };
+        this.render();
+      })();
+      return;
+    }
+    if (seq === "\x1b[A" || seq === "k") {
+      this.state.dashCursor = (this.state.dashCursor + n - 1) % n;
+      this.render();
+      return;
+    }
+    if (seq === "\x1b[B" || seq === "j" || seq === "\t") {
+      this.state.dashCursor = (this.state.dashCursor + 1) % n;
+      this.render();
+      return;
+    }
+    if (seq >= "1" && seq <= "9") {
+      this.state.dashCursor = Number(seq) - 1;
+      void this.triggerDashboardAction(this.state.dashCursor);
+      return;
+    }
+    if (seq === "\r" || seq === "\n") {
+      void this.triggerDashboardAction(this.state.dashCursor);
+    }
+  }
+
+  private async triggerDashboardAction(idx: number): Promise<void> {
+    this.state.toast = null;
+    const root = this.state.status?.root || this.state.installRoot;
+    switch (idx) {
+      case 0:
+        await this.launchUbuntuShell();
+        break;
+      case 1:
+        await this.runInteractiveSubprocess(
+          [`${root}/bin/bash`, "-c", `source "${root}/env.sh" && apt update && apt upgrade -y`],
+          ubuntuEnv(root),
+          "==> 正在执行 apt update && apt upgrade -y ...",
+          true
+        );
+        await this.refreshStatus();
+        this.render();
+        break;
+      case 2:
+        await this.refreshStatus();
+        this.state.guiCursor = 0;
+        this.state.screen = "gui-panel";
+        this.render();
+        break;
+      case 3:
+        this.state.screen = "mirror-picker";
+        this.render();
+        break;
+      case 4:
+        await this.runStreamedTask("刷新 Shell 环境变量", [
+          "configure-env",
+          "--root",
+          root,
+          "--bin-dir",
+          defaultBinDir(),
+        ]);
+        break;
+      case 5:
+        await this.runStreamedTask("系统自检与一键修复", [
+          "repair",
+          "--root",
+          root,
+          "--bin-dir",
+          defaultBinDir(),
+        ]);
+        break;
+      case 6:
+        this.state.auth = await queryAuth();
+        this.state.authReturnTarget = "dashboard";
+        this.state.authNotice = this.state.auth.loggedIn
+          ? `当前已登录华为开发者账号: ${this.state.auth.user}。可按 Enter 重新登录，或按 Esc 返回。`
+          : "当前未登录华为开发者账号。按 Enter 启动登录流程。";
+        this.state.screen = "huawei-auth";
+        this.render();
+        break;
+      case 7:
+        this.state.wizardCursor = 0;
+        this.state.screen = "wizard";
+        this.render();
+        break;
+      case 8:
+        this.state.uninstallRemoveHap = Boolean(this.state.status?.hapInstalled);
+        this.state.uninstallCursor = 2; // default focus on Cancel for safety
+        this.state.screen = "confirm-uninstall";
+        this.render();
+        break;
+      case 9:
+        this.quit(0);
+        break;
+    }
+  }
+
+  private async launchUbuntuShell(): Promise<void> {
+    const root = this.state.status?.root || this.state.installRoot;
+    await this.runInteractiveSubprocess(
+      [`${root}/usr/local/bin/apt-ohos-shell`],
+      ubuntuEnv(root),
+      `==> 已进入 apt-ohos Ubuntu 24.04 ARM64 终端 (${root})，输入 exit 返回 TUI 控制台`,
+      false
+    );
+    await this.refreshStatus();
+    this.render();
+  }
+
+  private readonly guiPanelItems = [
+    "一键安装 / 补齐 Linux GUI + GPU 组件并自动签装 HAP",
+    "仅重新申请签名证书并签装显示容器 HAP (com.aptohos.display)",
+    "启动 GPU + GUI 后台服务 (apt-ohos-gpu & apt-ohos-gui)",
+    "重启 GPU + GUI 后台服务",
+    "停止 GPU + GUI 后台服务",
+    "卸载显示容器 HAP (com.aptohos.display)",
+    "返回主控制台",
+  ];
+
+  private handleGuiPanelKey(seq: string): void {
+    const n = this.guiPanelItems.length;
+    if (seq === "\x1b" || seq === "q" || seq === "Q") {
+      this.state.screen = "dashboard";
+      this.render();
+      return;
+    }
+    if (seq === "\x1b[A" || seq === "k") {
+      this.state.guiCursor = (this.state.guiCursor + n - 1) % n;
+      this.render();
+      return;
+    }
+    if (seq === "\x1b[B" || seq === "j" || seq === "\t") {
+      this.state.guiCursor = (this.state.guiCursor + 1) % n;
+      this.render();
+      return;
+    }
+    if (seq === "\r" || seq === "\n") {
+      void this.triggerGuiAction(this.state.guiCursor);
+    }
+  }
+
+  private async triggerGuiAction(idx: number): Promise<void> {
+    const root = this.state.status?.root || this.state.installRoot;
+    switch (idx) {
+      case 0: {
+        this.state.auth = await queryAuth();
+        if (!this.state.auth.loggedIn) {
+          this.state.authReturnTarget = "gui-panel-install";
+          this.state.authNotice = "安装 Linux GUI 与自动签装 HAP 前，请先登录华为开发者账号。";
+          this.state.screen = "huawei-auth";
+          this.render();
+          return;
+        }
+        await this.executeGuiInstall(false);
+        break;
+      }
+      case 1: {
+        this.state.auth = await queryAuth();
+        if (!this.state.auth.loggedIn) {
+          this.state.authReturnTarget = "gui-panel-install";
+          this.state.authNotice = "签装 HAP 前需要先登录华为开发者账号。";
+          this.state.screen = "huawei-auth";
+          this.render();
+          return;
+        }
+        const args = ["gui-install", "--root", root, "--force-hap-sign"];
+        if (this.state.distDir) args.push("--dist-dir", this.state.distDir);
+        if (this.state.releaseBase) args.push("--release-base", this.state.releaseBase);
+        await this.runStreamedTask("重新签名并安装 GUI 显示容器 HAP", args);
+        break;
+      }
+      case 2:
+        await this.runStreamedTask("启动 GPU 与无缝 GUI 服务", ["service", "start", "all", "--root", root]);
+        break;
+      case 3:
+        await this.runStreamedTask("重启 GPU 与无缝 GUI 服务", ["service", "restart", "all", "--root", root]);
+        break;
+      case 4:
+        await this.runStreamedTask("停止 GPU 与无缝 GUI 服务", ["service", "stop", "all", "--root", root]);
+        break;
+      case 5:
+        await this.runStreamedTask("卸载 GUI 显示容器 HAP", ["hap-uninstall"]);
+        break;
+      case 6:
+        this.state.screen = "dashboard";
+        this.render();
+        break;
+    }
+  }
+
+  private handleMirrorPickerKey(seq: string): void {
+    const n = MIRROR_PRESETS.length;
+    if (seq === "\x1b" || seq === "q" || seq === "Q") {
+      this.state.screen = "dashboard";
+      this.render();
+      return;
+    }
+    if (seq === "\x1b[A" || seq === "k") {
+      this.state.mirrorCursor = (this.state.mirrorCursor + n - 1) % n;
+      this.render();
+      return;
+    }
+    if (seq === "\x1b[B" || seq === "j") {
+      this.state.mirrorCursor = (this.state.mirrorCursor + 1) % n;
+      this.render();
+      return;
+    }
+    if (seq === "\r" || seq === "\n") {
+      const m = MIRROR_PRESETS[this.state.mirrorCursor];
+      const root = this.state.status?.root || this.state.installRoot;
+      void this.runStreamedTask(`切换 APT 镜像源 -> ${m.name}`, [
+        "set-mirror",
+        "--root",
+        root,
+        "--mirror",
+        m.url,
+      ]);
+    }
+  }
+
+  private handleUninstallConfirmKey(seq: string): void {
+    // 0: toggle remove HAP, 1: Confirm Uninstall, 2: Cancel
+    if (seq === "\x1b" || seq === "q" || seq === "Q") {
+      this.state.screen = "dashboard";
+      this.render();
+      return;
+    }
+    if (seq === "\x1b[A" || seq === "k") {
+      this.state.uninstallCursor = (this.state.uninstallCursor + 2) % 3;
+      this.render();
+      return;
+    }
+    if (seq === "\x1b[B" || seq === "j" || seq === "\t") {
+      this.state.uninstallCursor = (this.state.uninstallCursor + 1) % 3;
+      this.render();
+      return;
+    }
+    if (this.state.uninstallCursor === 0 && (seq === " " || seq === "\r" || seq === "\n")) {
+      this.state.uninstallRemoveHap = !this.state.uninstallRemoveHap;
+      this.render();
+      return;
+    }
+    if (seq === "\r" || seq === "\n") {
+      if (this.state.uninstallCursor === 1) {
+        const root = this.state.status?.root || this.state.installRoot;
+        const args = ["uninstall", "--root", root];
+        if (this.state.uninstallRemoveHap) args.push("--remove-hap");
+        void this.runStreamedTask("卸载 apt-ohos", args);
+      } else {
+        this.state.screen = "dashboard";
+        this.render();
+      }
+    }
+  }
+
+  // ==========================================================================
+  // Streamed Rust Engine Task Runners
+  // ==========================================================================
+
+  private async executeInstall(skipHap: boolean): Promise<void> {
+    const mirror = MIRROR_PRESETS[this.state.mirrorIdx].url;
+    const args = [
+      "install",
+      "--root",
+      this.state.installRoot,
+      "--mirror",
+      mirror,
+      "--bin-dir",
+      defaultBinDir(),
+    ];
+    if (this.state.withGui) args.push("--with-gui");
+    if (skipHap) args.push("--skip-hap");
+    if (this.state.distDir) args.push("--dist-dir", this.state.distDir);
+    if (this.state.releaseBase) args.push("--release-base", this.state.releaseBase);
+
+    await this.runStreamedTask(
+      this.state.withGui ? "安装 apt-ohos + Linux GUI & GPU + 自动签装 HAP" : "安装 apt-ohos (Ubuntu 24.04 ARM64)",
+      args
+    );
+  }
+
+  private async executeGuiInstall(skipHap: boolean): Promise<void> {
+    const root = this.state.status?.root || this.state.installRoot;
+    const args = ["gui-install", "--root", root];
+    if (skipHap) args.push("--skip-hap");
+    if (this.state.distDir) args.push("--dist-dir", this.state.distDir);
+    if (this.state.releaseBase) args.push("--release-base", this.state.releaseBase);
+    await this.runStreamedTask("安装 Linux GUI + Maleoon 916 GPU 与自动签装 HAP", args);
+  }
+
+  private async runStreamedTask(title: string, engineArgs: string[]): Promise<void> {
+    this.state.screen = "progress";
+    this.state.taskTitle = title;
+    this.state.steps = [];
+    this.state.percent = 0;
+    this.state.detail = "正在初始化 Rust 工具链引擎...";
+    this.state.logs = [];
+    this.state.logScrollOffset = 0;
+    this.state.startedAt = Date.now();
+    this.state.taskRunning = true;
+    this.state.taskResult = null;
+    this.render();
+
+    const result = await runEngineStream(engineArgs, (ev: EngineEvent) => {
+      if (ev.type === "step") {
+        const existing = this.state.steps.find((s) => s.id === ev.id);
+        if (existing) {
+          existing.state = ev.state;
+          existing.label = ev.label;
+        } else {
+          this.state.steps.push({
+            index: ev.index,
+            total: ev.total,
+            id: ev.id,
+            label: ev.label,
+            state: ev.state,
+          });
+        }
+        if (ev.total > 0) {
+          const doneCount = this.state.steps.filter((s) => s.state === "done").length;
+          const computed = Math.round((doneCount / ev.total) * 100);
+          if (computed > this.state.percent) this.state.percent = Math.min(99, computed);
+        }
+      } else if (ev.type === "progress") {
+        this.state.percent = Math.max(this.state.percent, ev.percent);
+        this.state.detail = ev.detail;
+      } else if (ev.type === "log") {
+        this.state.logs.push(ev.message);
+        if (this.state.logs.length > 500) this.state.logs.shift();
+      } else if (ev.type === "done") {
+        if (ev.ok) this.state.percent = 100;
+        this.state.detail = ev.message;
+      }
+      this.render();
+    });
+
+    this.state.taskRunning = false;
+    this.state.taskResult = result;
+    if (result.ok) {
+      this.state.percent = 100;
+    } else {
+      for (const s of this.state.steps) {
+        if (s.state === "running") s.state = "error";
+      }
+    }
+    await this.refreshStatus();
+    this.render();
+  }
+
+  // ==========================================================================
+  // Renderers
+  // ==========================================================================
+
+  private renderHeader(cols: number, subtitle: string): string[] {
+    const inner = cols - 2;
+    const left = `  ${C.brand}${C.bold}◆ apt-ohos${C.reset} ${C.subtext}v${VERSION}${C.reset}  ${C.dim}│${C.reset}  ${C.text}${subtitle}${C.reset}`;
+    const st = this.state.status;
+    const rightBadge = st?.installed
+      ? badge("已安装", "ok")
+      : st === null
+        ? badge("检测中", "info")
+        : badge("未安装", "warn");
+    const bar = `${C.bgHeader}${padRight(`${left}   ${rightBadge}`, cols)}${C.reset}`;
+    const rule = `${C.border}${"━".repeat(cols)}${C.reset}`;
+    return [bar, rule, ""];
+  }
+
+  private renderFooter(cols: number, hints: string): string[] {
+    return [
+      `${C.border}${"─".repeat(cols)}${C.reset}`,
+      `${C.bgHeader}${padRight(`  ${C.subtext}${hints}${C.reset}`, cols)}${C.reset}`,
+    ];
+  }
+
+  private render(): void {
+    const { cols, rows } = termSize();
+    let body: string[] = [];
+    let subtitle = "";
+    let hints = "";
+
+    switch (this.state.screen) {
+      case "loading":
+        subtitle = "正在探测 HarmonyOS 系统环境";
+        hints = "Ctrl+C 退出";
+        body = this.renderLoading(cols, rows - 6);
+        break;
+      case "wizard":
+        subtitle = "交互式安装向导 · Ubuntu 24.04 ARM64 + 原生鸿蒙适配";
+        hints = this.state.editingRoot
+          ? "输入安装路径  │  Enter 完成编辑  │  Esc 取消"
+          : "↑/↓ 选择配置项  │  Space / ←/→ 切换开关与镜像  │  Enter 确认/开始安装  │  Q 退出";
+        body = this.renderWizard(cols);
+        break;
+      case "huawei-auth":
+        subtitle = "华为开发者账号登录引导（HAP 自动签名）";
+        hints = "Enter 启动华为账号登录  │  R 重新检测状态  │  S 跳过 HAP 签装  │  Esc 返回";
+        body = this.renderHuaweiAuth(cols);
+        break;
+      case "progress":
+        subtitle = this.state.taskTitle;
+        hints = this.state.taskRunning
+          ? "↑/↓ 滚动实时日志  │  正在执行中，请勿关闭终端..."
+          : "↑/↓ 滚动日志  │  Enter 查看结果摘要";
+        body = this.renderProgress(cols, rows - 6);
+        break;
+      case "done":
+        subtitle = this.state.taskResult?.ok ? "操作完成" : "操作未完成";
+        hints = "Enter 返回主界面  │  S 进入 Ubuntu 终端  │  Q 退出";
+        body = this.renderDone(cols);
+        break;
+      case "dashboard":
+        subtitle = "HarmonyOS PC · Ubuntu 24.04 ARM64 管理控制台";
+        hints = "↑/↓ 选择功能  │  1-9 快捷执行  │  Enter 确认  │  R 刷新状态  │  Q 退出";
+        body = this.renderDashboard(cols);
+        break;
+      case "gui-panel":
+        subtitle = "Linux GUI 桌面 · Maleoon 916 硬件 GPU · HAP 显示容器管理";
+        hints = "↑/↓ 选择操作  │  Enter 执行  │  Esc / Q 返回主控制台";
+        body = this.renderGuiPanel(cols);
+        break;
+      case "mirror-picker":
+        subtitle = "切换 Ubuntu 24.04 ARM64 APT 镜像源";
+        hints = "↑/↓ 选择镜像源  │  Enter 立即应用  │  Esc 返回";
+        body = this.renderMirrorPicker(cols);
+        break;
+      case "confirm-uninstall":
+        subtitle = "卸载确认";
+        hints = "↑/↓ 选择  │  Space 切换选项  │  Enter 确认  │  Esc 取消";
+        body = this.renderUninstallConfirm(cols);
+        break;
+    }
+
+    const header = this.renderHeader(cols, subtitle);
+    const footer = this.renderFooter(cols, hints);
+    const bodyBudget = Math.max(4, rows - header.length - footer.length);
+    const trimmedBody = body.slice(0, bodyBudget);
+    while (trimmedBody.length < bodyBudget) trimmedBody.push("");
+
+    renderScreen([...header, ...trimmedBody, ...footer]);
+  }
+
+  private renderLoading(cols: number, availH: number): string[] {
+    const sp = SPINNER[this.state.spinnerTick];
+    const lines: string[] = [];
+    const padTop = Math.max(2, Math.floor((availH - 5) / 2));
+    for (let i = 0; i < padTop; i++) lines.push("");
+    lines.push(padCenter(`${C.cyan}${C.bold}${sp} 正在通过 Rust 引擎探测 HarmonyOS 环境与设备状态...${C.reset}`, cols));
+    lines.push("");
+    lines.push(padCenter(`${C.subtext}检查 /opt/apt-ohos · 华为账号状态 · HDC 设备 · GPU/GUI 服务${C.reset}`, cols));
+    return lines;
+  }
+
+  private renderWizard(cols: number): string[] {
+    const w = Math.min(cols - 4, 104);
+    const indent = " ".repeat(Math.max(1, Math.floor((cols - w) / 2)));
+    const st = this.state.status;
+    const auth = this.state.auth;
+    const mirror = MIRROR_PRESETS[this.state.mirrorIdx];
+
+    const preflightLines = [
+      `${C.subtext}主机架构:${C.reset} ${C.text}HarmonyOS PC (AArch64)${C.reset}    ` +
+        `${C.subtext}/opt 可写:${C.reset} ${st?.optWritable !== false ? `${C.emerald}✓ 正常 (hmfs)${C.reset}` : `${C.coral}✗ 不可写${C.reset}`}    ` +
+        `${C.subtext}核心引擎:${C.reset} ${C.cyan}Rust 原生工具链${C.reset}`,
+      `${C.subtext}签名工具:${C.reset} ${auth?.hasDevecocli ? `${C.emerald}✓ devecocli${C.reset}` : `${C.amber}○ 缺少 devecocli${C.reset}`}  ` +
+        `${auth?.hasHapSignTool ? `${C.emerald}✓ hap-sign-tool${C.reset}` : `${C.amber}○ 缺少 hap-sign-tool${C.reset}`}  ` +
+        `${C.subtext}本机 HDC:${C.reset} ${auth?.hdcTarget ? `${C.emerald}${auth.hdcTarget}${C.reset}` : `${C.amber}未连接${C.reset}`}`,
+    ];
+    const preCard = box("系统预检 (Preflight)", preflightLines, w, { borderColor: C.border });
+
+    const rowStyle = (idx: number, content: string) => {
+      const sel = this.state.wizardCursor === idx;
+      const ptr = sel ? `${C.cyan}${C.bold}▶ ${C.reset}` : "  ";
+      const bgLine = sel ? `${C.bgSelect}${padRight(`${ptr}${content}`, w - 4)}${C.reset}` : `${ptr}${content}`;
+      return bgLine;
+    };
+
+    const rootDisplay = this.state.editingRoot
+      ? `${C.amber}${this.state.installRoot}▌${C.reset} ${C.dim}(编辑中...)${C.reset}`
+      : `${C.text}${this.state.installRoot}${C.reset} ${C.dim}(Enter 修改)${C.reset}`;
+
+    const guiCheck = this.state.withGui
+      ? `${C.emerald}${C.bold}[✓]${C.reset}`
+      : `${C.subtext}[ ]${C.reset}`;
+
+    const cfgLines: string[] = [
+      rowStyle(0, `${C.bold}安装目录 (Prefix):${C.reset}   ${rootDisplay}`),
+      "",
+      rowStyle(1, `${C.bold}Ubuntu 镜像源:${C.reset}       ${C.cyan}◂ ${mirror.name} ▸${C.reset}  ${C.dim}(Space / ←→ 切换)${C.reset}`),
+      `      ${C.dim}${mirror.url}${C.reset}`,
+      "",
+      rowStyle(
+        2,
+        `${guiCheck} ${C.bold}安装终端 GUI 桌面 + Maleoon 916 硬件 GPU 支持${C.reset} ${C.dim}(可选，默认不勾选)${C.reset}`
+      ),
+    ];
+
+    if (this.state.withGui) {
+      const acct = auth?.loggedIn
+        ? `${C.emerald}✓ 华为账号已登录 (${auth.user})${C.reset} — 将全自动申请证书并签装 HAP`
+        : `${C.amber}⚠ 尚未登录华为账号${C.reset} — 开始安装时将自动引导您登录并全自动签装 HAP`;
+      cfgLines.push(`      ${C.cyan}↳ 包含:${C.reset} ${C.subtext}无缝无边框 Linux 窗口 · OpenGL/GLES GPU 加速 · 中文字体 · 自动签装显示容器 HAP${C.reset}`);
+      cfgLines.push(`      ${C.cyan}↳ 账号:${C.reset} ${acct}`);
+    } else {
+      cfgLines.push(`      ${C.dim}↳ 仅安装 Ubuntu 24.04 ARM64 命令行环境与完整 APT 包管理（安装后也可随时开启 GUI）${C.reset}`);
+    }
+
+    cfgLines.push("");
+    cfgLines.push(`  ${C.emerald}✓${C.reset} ${C.subtext}自动配置环境变量:${C.reset} ${C.text}安装完成后自动写入 ~/.zshrc (及 .bashrc/.profile)，新开终端即生效${C.reset}`);
+    cfgLines.push("");
+
+    const startSelected = this.state.wizardCursor === 3;
+    const startBtn = startSelected
+      ? `${C.bgSelect}${C.emerald}${C.bold}  ▶  开始安装 apt-ohos  ${this.state.withGui ? "(含 GUI & 自动签装 HAP)" : "(标准命令行版)"}  ${C.reset}`
+      : `${C.border}  [ 开始安装 apt-ohos ${this.state.withGui ? "(含 GUI & 自动签装 HAP)" : "(标准命令行版)"} ]${C.reset}`;
+    cfgLines.push(padCenter(startBtn, w - 4));
+
+    const cfgCard = box("安装选项配置", cfgLines, w, { borderColor: C.borderFocus, titleColor: C.cyan });
+
+    const out: string[] = [];
+    for (const l of preCard) out.push(indent + l);
+    out.push("");
+    for (const l of cfgCard) out.push(indent + l);
+    return out;
+  }
+
+  private renderHuaweiAuth(cols: number): string[] {
+    const w = Math.min(cols - 4, 92);
+    const indent = " ".repeat(Math.max(1, Math.floor((cols - w) / 2)));
+    const auth = this.state.auth;
+
+    const lines = [
+      `${C.amber}${C.bold}为什么需要登录华为开发者账号？${C.reset}`,
+      "",
+      `${C.text}HarmonyOS PC 要求本地安装的显示容器 HAP (${C.cyan}com.aptohos.display${C.text}) 必须使用`,
+      `与当前设备 UDID 绑定的个人调试证书签名。登录华为账号后，${C.cyan}apt-ohos${C.text} 的 Rust 签名引擎将：`,
+      "",
+      `  ${C.emerald}1.${C.reset} 自动识别当前设备 (${auth?.hdcTarget || "127.0.0.1:40665"}) 并向 AppGallery Connect 申请调试证书与 Profile`,
+      `  ${C.emerald}2.${C.reset} 自动解密本地签名凭据并对 GitHub 发布的未签名 HAP 执行 ${C.cyan}hap-sign-tool${C.reset} 签名`,
+      `  ${C.emerald}3.${C.reset} 自动调用 ${C.cyan}hdc install -r${C.reset} 将已签名的显示容器安装到本机`,
+      "",
+      `${C.border}${"─".repeat(w - 6)}${C.reset}`,
+      `${C.subtext}当前账号状态:${C.reset} ${
+        auth?.loggedIn
+          ? `${C.emerald}${C.bold}✓ 已登录 (${auth.user})${C.reset}`
+          : `${C.coral}${C.bold}✗ 未登录${C.reset}`
+      }    ${C.subtext}devecocli:${C.reset} ${auth?.hasDevecocli ? `${C.emerald}✓ 可用${C.reset}` : `${C.coral}✗ 未安装${C.reset}`}`,
+      "",
+      `${C.amber}${this.state.authNotice}${C.reset}`,
+      "",
+      `  ${badge("Enter", "info")} 立即登录华为开发者账号 (devecocli auth login)`,
+      `  ${badge("  R  ", "ok")} 重新检测登录状态`,
+      this.state.authReturnTarget !== "dashboard"
+        ? `  ${badge("  S  ", "warn")} 暂不签装 HAP（仅安装 Linux 侧 GUI 软件包）`
+        : `  ${badge(" Esc ", "warn")} 返回控制台`,
+    ];
+
+    const card = box("华为开发者账号授权与自动签名引导", lines, w, {
+      borderColor: C.amber,
+      titleColor: C.amber,
+    });
+    return ["", ...card.map((l) => indent + l)];
+  }
+
+  private renderProgress(cols: number, availH: number): string[] {
+    const w = Math.min(cols - 4, 108);
+    const indent = " ".repeat(Math.max(1, Math.floor((cols - w) / 2)));
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - this.state.startedAt) / 1000));
+    const mm = String(Math.floor(elapsedSec / 60)).padStart(2, "0");
+    const ss = String(elapsedSec % 60).padStart(2, "0");
+    const sp = this.state.taskRunning ? `${C.cyan}${SPINNER[this.state.spinnerTick]}${C.reset}` : this.state.taskResult?.ok ? `${C.emerald}✓${C.reset}` : `${C.coral}✗${C.reset}`;
+
+    const progLines = [
+      `${sp} ${C.bold}${C.text}${this.state.detail}${C.reset}   ${C.dim}(耗时 ${mm}:${ss})${C.reset}`,
+      "",
+      progressBar(this.state.percent, Math.max(20, w - 16)),
+    ];
+    const progCard = box("执行进度", progLines, w, {
+      borderColor: this.state.taskResult ? (this.state.taskResult.ok ? C.emerald : C.coral) : C.cyan,
+      titleColor: C.cyan,
+    });
+
+    const stepLines: string[] = [];
+    if (this.state.steps.length === 0) {
+      stepLines.push(`${C.subtext}  正在准备任务阶段...${C.reset}`);
+    } else {
+      for (const s of this.state.steps) {
+        let icon = `${C.dim}○${C.reset}`;
+        let col = C.subtext;
+        if (s.state === "running") {
+          icon = `${C.cyan}${SPINNER[this.state.spinnerTick]}${C.reset}`;
+          col = `${C.text}${C.bold}`;
+        } else if (s.state === "done") {
+          icon = `${C.emerald}✓${C.reset}`;
+          col = C.emerald;
+        } else if (s.state === "error") {
+          icon = `${C.coral}✗${C.reset}`;
+          col = C.coral;
+        }
+        stepLines.push(` ${icon}  ${C.dim}[${s.index}/${s.total}]${C.reset} ${col}${s.label}${C.reset}`);
+      }
+    }
+    const stepCard = box("阶段清单", stepLines, w, { borderColor: C.border });
+
+    const usedH = progCard.length + stepCard.length + 4;
+    const logH = Math.max(4, availH - usedH);
+    const totalLogs = this.state.logs.length;
+    const endIdx = Math.max(0, totalLogs - this.state.logScrollOffset);
+    const startIdx = Math.max(0, endIdx - logH);
+    const slice = this.state.logs.slice(startIdx, endIdx);
+    const logLines = slice.length > 0
+      ? slice.map((l) => `${C.subtext}${truncate(l, w - 6)}${C.reset}`)
+      : [`${C.dim}等待输出日志...${C.reset}`];
+    while (logLines.length < logH) logLines.push("");
+
+    const logTitle = this.state.logScrollOffset > 0
+      ? `实时日志 (已向上滚动 ${this.state.logScrollOffset} 行 · 共 ${totalLogs} 行)`
+      : `实时日志 (共 ${totalLogs} 行)`;
+    const logCard = box(logTitle, logLines, w, { borderColor: C.border, titleColor: C.subtext });
+
+    const out = [
+      ...progCard.map((l) => indent + l),
+      ...stepCard.map((l) => indent + l),
+      ...logCard.map((l) => indent + l),
+    ];
+
+    if (!this.state.taskRunning && this.state.taskResult) {
+      const msg = this.state.taskResult.ok
+        ? `${C.emerald}${C.bold}✓ ${this.state.taskResult.message}  —  按 Enter 继续${C.reset}`
+        : `${C.coral}${C.bold}✗ 失败: ${this.state.taskResult.message}  —  按 Enter 返回${C.reset}`;
+      out.push(indent + "  " + msg);
+    }
+    return out;
+  }
+
+  private renderDone(cols: number): string[] {
+    const w = Math.min(cols - 4, 92);
+    const indent = " ".repeat(Math.max(1, Math.floor((cols - w) / 2)));
+    const ok = Boolean(this.state.taskResult?.ok);
+    const st = this.state.status;
+
+    const lines: string[] = [
+      ok
+        ? `${C.emerald}${C.bold}✓ ${this.state.taskResult?.message || "操作已成功完成！"}${C.reset}`
+        : `${C.coral}${C.bold}✗ ${this.state.taskResult?.message || "操作执行失败"}${C.reset}`,
+      "",
+    ];
+
+    if (st?.installed) {
+      lines.push(`${C.subtext}安装路径:${C.reset} ${C.text}${st.root}${C.reset}`);
+      lines.push(`${C.subtext}发行版本:${C.reset} ${C.text}${st.ubuntuVersion || "Ubuntu 24.04 ARM64"}${C.reset} (${st.packageCount} 个软件包)`);
+      lines.push(`${C.subtext}环境变量:${C.reset} ${st.envConfigured ? `${C.emerald}✓ 已写入 ~/.zshrc${C.reset} ${C.dim}(当前终端请执行: source ~/.zshrc)${C.reset}` : `${C.amber}未配置${C.reset}`}`);
+      lines.push(`${C.subtext}GUI/GPU :${C.reset} ${st.guiPackagesInstalled ? `${C.emerald}✓ 已安装${C.reset}` : `${C.subtext}未安装 (可在管理控制台随时安装)${C.reset}`}  │  HAP: ${st.hapInstalled ? `${C.emerald}✓ com.aptohos.display${C.reset}` : `${C.subtext}未安装${C.reset}`}`);
+      lines.push("");
+      lines.push(`${C.cyan}快速上手:${C.reset}`);
+      lines.push(`  • ${C.text}source ~/.zshrc${C.reset}            ${C.dim}# 立即在当前终端生效${C.reset}`);
+      lines.push(`  • ${C.text}apt update && apt install${C.reset}  ${C.dim}# 直接安装 Linux ARM64 软件包${C.reset}`);
+      lines.push(`  • ${C.text}apt-ohos${C.reset}                   ${C.dim}# 随时打开交互式管理控制台${C.reset}`);
+    } else if (ok) {
+      lines.push(`${C.subtext}apt-ohos 环境已清理完毕。随时运行 ${C.text}apt-ohos${C.subtext} 可重新进入安装向导。${C.reset}`);
+    }
+
+    lines.push("");
+    lines.push(
+      `  ${badge("Enter", "info")} ${st?.installed ? "进入管理控制台" : "返回安装向导"}   ` +
+        (st?.installed ? `${badge("  S  ", "ok")} 立即进入 Ubuntu Shell   ` : "") +
+        `${badge("  Q  ", "warn")} 退出`
+    );
+
+    const card = box(ok ? "执行成功" : "执行失败", lines, w, {
+      borderColor: ok ? C.emerald : C.coral,
+      titleColor: ok ? C.emerald : C.coral,
+    });
+    return ["", ...card.map((l) => indent + l)];
+  }
+
+  private renderDashboard(cols: number): string[] {
+    const w = Math.min(cols - 4, 112);
+    const indent = " ".repeat(Math.max(1, Math.floor((cols - w) / 2)));
+    const st = this.state.status!;
+
+    const leftW = Math.floor((w - 2) / 2);
+    const rightW = w - 2 - leftW;
+
+    const mirrorName =
+      MIRROR_PRESETS.find((m) => m.url === st.mirror)?.name || st.mirror || "未配置";
+
+    const envCard = box(
+      "Linux 运行时环境",
+      [
+        `${C.subtext}发行版  :${C.reset} ${C.text}${C.bold}${st.ubuntuVersion || "Ubuntu 24.04 ARM64"}${C.reset}`,
+        `${C.subtext}安装路径:${C.reset} ${C.text}${st.root}${C.reset}`,
+        `${C.subtext}软件包  :${C.reset} ${C.cyan}${st.packageCount}${C.reset} ${C.subtext}已安装  ·  磁盘 ${C.text}${st.diskUsageMb} MB${C.reset}`,
+        `${C.subtext}镜像源  :${C.reset} ${C.text}${mirrorName}${C.reset}`,
+        `${C.subtext}环境变量:${C.reset} ${st.envConfigured ? `${C.emerald}✓ 已配置 (~/.zshrc)${C.reset}` : `${C.amber}⚠ 未写入 Shell RC${C.reset}`}`,
+      ],
+      leftW,
+      { borderColor: C.border, titleColor: C.brand }
+    );
+
+    const gpuStr = st.gpuServiceActive
+      ? `${C.emerald}● 运行中${C.reset} ${st.virglSocketReady ? `${C.dim}(virpipe 就绪)${C.reset}` : ""}`
+      : st.gpuBridgeInstalled
+        ? `${C.subtext}○ 已停止${C.reset}`
+        : `${C.dim}未部署${C.reset}`;
+    const guiStr = st.guiServiceActive
+      ? `${C.emerald}● 运行中${C.reset} ${st.x11SocketReady ? `${C.dim}(DISPLAY :1)${C.reset}` : ""}`
+      : st.guiPackagesInstalled
+        ? `${C.subtext}○ 已停止${C.reset}`
+        : `${C.dim}未安装${C.reset}`;
+    const hapStr = st.hapInstalled
+      ? `${C.emerald}✓ 已安装${C.reset} ${C.dim}(com.aptohos.display)${C.reset}`
+      : `${C.subtext}○ 未安装${C.reset}`;
+    const hwStr = st.huaweiLoggedIn
+      ? `${C.emerald}✓ ${st.huaweiUser}${C.reset}`
+      : `${C.amber}○ 未登录${C.reset}`;
+
+    const guiCard = box(
+      "GUI 桌面与 Maleoon 916 GPU",
+      [
+        `${C.subtext}GPU 桥接:${C.reset} ${gpuStr}`,
+        `${C.subtext}X11 桌面:${C.reset} ${guiStr}`,
+        `${C.subtext}显示容器:${C.reset} ${hapStr}`,
+        `${C.subtext}华为账号:${C.reset} ${hwStr}`,
+        `${C.subtext}本机 HDC:${C.reset} ${st.hdcTarget ? `${C.cyan}${st.hdcTarget}${C.reset}` : `${C.amber}未连接${C.reset}`}`,
+      ],
+      rightW,
+      { borderColor: C.border, titleColor: C.cyan }
+    );
+
+    const topCards = sideBySide(envCard, guiCard, leftW, 2);
+
+    const menuLines: string[] = [];
+    for (let i = 0; i < this.dashItems.length; i++) {
+      const it = this.dashItems[i];
+      const sel = i === this.state.dashCursor;
+      const line = `${sel ? `${C.cyan}${C.bold}▶` : " "} ${C.dim}[${it.key}]${C.reset} ${C.cyan}${it.icon}${C.reset} ${sel ? `${C.text}${C.bold}` : C.text}${it.title}${C.reset}  ${C.dim}— ${it.desc}${C.reset}`;
+      menuLines.push(sel ? `${C.bgSelect}${padRight(line, w - 4)}${C.reset}` : line);
+    }
+
+    const menuCard = box("交互式操作菜单", menuLines, w, {
+      borderColor: C.borderFocus,
+      titleColor: C.brand,
+    });
+
+    const out = [
+      ...topCards.map((l) => indent + l),
+      "",
+      ...menuCard.map((l) => indent + l),
+    ];
+
+    if (this.state.toast) {
+      out.push("");
+      out.push(indent + "  " + badge(this.state.toast.text, this.state.toast.tone));
+    }
+    return out;
+  }
+
+  private renderGuiPanel(cols: number): string[] {
+    const w = Math.min(cols - 4, 98);
+    const indent = " ".repeat(Math.max(1, Math.floor((cols - w) / 2)));
+    const st = this.state.status!;
+
+    const infoCard = box(
+      "GUI / GPU 实时状态",
+      [
+        `${C.subtext}X11/Mesa 包:${C.reset} ${st.guiPackagesInstalled ? `${C.emerald}✓ 已安装${C.reset}` : `${C.amber}○ 未安装${C.reset}`}    ` +
+          `${C.subtext}GPU 服务:${C.reset} ${st.gpuServiceActive ? `${C.emerald}● 运行中${C.reset}` : `${C.subtext}○ 未运行${C.reset}`}    ` +
+          `${C.subtext}GUI 服务:${C.reset} ${st.guiServiceActive ? `${C.emerald}● 运行中${C.reset}` : `${C.subtext}○ 未运行${C.reset}`}`,
+        `${C.subtext}显示容器 HAP:${C.reset} ${st.hapInstalled ? `${C.emerald}✓ com.aptohos.display${C.reset}` : `${C.amber}○ 未安装${C.reset}`}    ` +
+          `${C.subtext}华为账号:${C.reset} ${st.huaweiLoggedIn ? `${C.emerald}✓ ${st.huaweiUser}${C.reset}` : `${C.amber}○ 未登录${C.reset}`}    ` +
+          `${C.subtext}HDC:${C.reset} ${st.hdcTarget ? `${C.cyan}${st.hdcTarget}${C.reset}` : `${C.coral}未连接${C.reset}`}`,
+      ],
+      w,
+      { borderColor: C.border }
+    );
+
+    const menuLines = this.guiPanelItems.map((label, i) => {
+      const sel = i === this.state.guiCursor;
+      const s = `${sel ? `${C.cyan}${C.bold}▶` : " "}  ${sel ? `${C.text}${C.bold}` : C.text}${label}${C.reset}`;
+      return sel ? `${C.bgSelect}${padRight(s, w - 4)}${C.reset}` : s;
+    });
+    const menuCard = box("GUI 与 HAP 操作", menuLines, w, {
+      borderColor: C.borderFocus,
+      titleColor: C.cyan,
+    });
+
+    return [
+      ...infoCard.map((l) => indent + l),
+      "",
+      ...menuCard.map((l) => indent + l),
+    ];
+  }
+
+  private renderMirrorPicker(cols: number): string[] {
+    const w = Math.min(cols - 4, 92);
+    const indent = " ".repeat(Math.max(1, Math.floor((cols - w) / 2)));
+    const cur = this.state.status?.mirror || "";
+    const lines = MIRROR_PRESETS.map((m, i) => {
+      const sel = i === this.state.mirrorCursor;
+      const isCur = m.url === cur;
+      const mark = isCur ? `${C.emerald} (当前)${C.reset}` : "";
+      const s = `${sel ? `${C.cyan}${C.bold}▶` : " "}  ${sel ? `${C.text}${C.bold}` : C.text}${m.name}${mark}  ${C.dim}${m.url}${C.reset}`;
+      return sel ? `${C.bgSelect}${padRight(s, w - 4)}${C.reset}` : s;
+    });
+    const card = box("选择 Ubuntu 24.04 ARM64 APT 镜像源", lines, w, {
+      borderColor: C.borderFocus,
+      titleColor: C.cyan,
+    });
+    return ["", ...card.map((l) => indent + l)];
+  }
+
+  private renderUninstallConfirm(cols: number): string[] {
+    const w = Math.min(cols - 4, 86);
+    const indent = " ".repeat(Math.max(1, Math.floor((cols - w) / 2)));
+    const root = this.state.status?.root || this.state.installRoot;
+
+    const chk = this.state.uninstallRemoveHap ? `${C.coral}${C.bold}[✓]${C.reset}` : `${C.subtext}[ ]${C.reset}`;
+    const row = (idx: number, txt: string) =>
+      this.state.uninstallCursor === idx
+        ? `${C.bgSelect}${padRight(`${C.cyan}${C.bold}▶ ${C.reset}${txt}`, w - 4)}${C.reset}`
+        : `  ${txt}`;
+
+    const lines = [
+      `${C.coral}${C.bold}⚠ 警告：此操作将彻底删除 ${root} 及其中的所有 Ubuntu 软件包和数据！${C.reset}`,
+      `${C.subtext}同时会停止 GPU/GUI 后台服务并移除 ~/.zshrc 中的 apt-ohos 环境变量配置。${C.reset}`,
+      "",
+      row(0, `${chk} 同时卸载鸿蒙 GUI 显示容器 HAP (com.aptohos.display)`),
+      "",
+      row(1, `${C.coral}${C.bold}确认彻底卸载 apt-ohos${C.reset}`),
+      row(2, `${C.emerald}取消并返回主控制台${C.reset}`),
+    ];
+
+    const card = box("确认卸载 apt-ohos", lines, w, {
+      borderColor: C.coral,
+      titleColor: C.coral,
+    });
+    return ["", ...card.map((l) => indent + l)];
+  }
+}
+
+// ============================================================================
+// Main
+// ============================================================================
+
+async function main(): Promise<void> {
+  const argv = process.argv.slice(2);
+  const handled = await handleNonInteractive(argv);
+  if (handled) return;
+
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    console.error("apt-ohos 交互式 TUI 需要在 TTY 终端中运行。非交互模式请使用 `apt-ohos install --yes` 或 `apt-ohos --help`。");
+    process.exit(1);
+  }
+
+  let root: string | undefined;
+  let distDir: string | undefined;
+  let releaseBase: string | undefined;
+  const forceWizard = argv[0] === "install";
+
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--root" && argv[i + 1]) root = argv[++i];
+    else if (argv[i] === "--dist-dir" && argv[i + 1]) distDir = argv[++i];
+    else if (argv[i] === "--release-base" && argv[i + 1]) releaseBase = argv[++i];
+  }
+
+  const app = new FullscreenTui({ root, distDir, releaseBase, forceWizard });
+  await app.start(forceWizard);
+}
+
+main().catch((err) => {
+  try {
+    process.stdout.write(ANSI.reset + ANSI.cursorShow + ANSI.altScreenOff);
+  } catch {}
+  console.error("apt-ohos TUI 发生未预期错误:", err);
+  process.exit(1);
+});

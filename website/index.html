@@ -1,0 +1,772 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>apt-ohos</title>
+  <meta name="description" content="面向鸿蒙 PC 的原生 APT 包管理器。" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%230f0f11' stroke='%234c4c50' stroke-width='6'/%3E%3Ccircle cx='64' cy='64' r='36' fill='none' stroke='%233551f3' stroke-width='8'/%3E%3Ccircle cx='88' cy='38' r='6' fill='%23f0f0f4'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --brand: #3551f3;
+      --brand-hi: #647bff;
+      --gray-0: #0f0f11;
+      --gray-1: #16161a;
+      --gray-2: #242428;
+      --gray-3: #4c4c50;
+      --gray-4: #828286;
+      --gray-5: #959597;
+      --gray-6: #c3c3c4;
+      --gray-7: #dbdbdc;
+      --gray-8: #eaeaeb;
+      --gray-9: #f0f0f4;
+      --ok: #98c379;
+      --mono: "JetBrains Mono", "Noto Sans Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "HarmonyOS Sans SC", "Inter", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    ::selection { background: rgba(53, 81, 243, 0.55); color: #ffffff; }
+
+    html, body {
+      height: 100%;
+      color-scheme: dark;
+      background: var(--gray-0);
+      color: var(--gray-9);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    main {
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 20px;
+    }
+
+    /* Ghostty-style Obsidian Terminal with HarmonyOS PC Window Chrome */
+    .terminal {
+      width: 100%;
+      max-width: 840px;
+      background: var(--gray-0);
+      border: 1px solid var(--gray-3);
+      border-radius: 12px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      margin-bottom: 24px;
+      transition: max-width 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .terminal.expanded {
+      max-width: 1040px;
+    }
+
+    .term-header {
+      height: 40px;
+      padding: 0 10px 0 14px;
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      border-bottom: 1px solid var(--gray-2);
+      background: var(--gray-0);
+      user-select: none;
+    }
+
+    .term-title {
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--gray-6);
+      text-align: center;
+      letter-spacing: 0.01em;
+    }
+
+    /* Authentic HarmonyOS PC Top-Right Three Buttons (Maximize/Restore, Minimize, Close) */
+    .hmos-controls {
+      justify-self: end;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      list-style: none;
+    }
+    .hmos-btn {
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: 50%;
+      background: transparent;
+      color: var(--gray-6);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 0.14s ease, color 0.14s ease;
+    }
+    .hmos-btn:hover {
+      background: rgba(255, 255, 255, 0.10);
+      color: var(--gray-9);
+    }
+    .hmos-btn.close:hover {
+      background: rgba(232, 64, 38, 0.24);
+      color: #ff6b57;
+    }
+    .hmos-btn svg {
+      width: 14px;
+      height: 14px;
+      display: block;
+    }
+
+    .term-body {
+      position: relative;
+      height: 368px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      background: var(--gray-0);
+    }
+
+    #star-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .pause-btn {
+      position: absolute;
+      right: 12px;
+      bottom: 10px;
+      border: 1px solid var(--gray-2);
+      background: rgba(22, 22, 26, 0.85);
+      color: var(--gray-4);
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 3px 9px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: color 0.14s, border-color 0.14s;
+    }
+    .pause-btn:hover { color: var(--gray-9); border-color: var(--gray-3); }
+
+    /* Tagline */
+    .tagline {
+      text-align: center;
+      color: var(--gray-5);
+      font-size: 17px;
+      font-weight: 400;
+      margin-bottom: 22px;
+      letter-spacing: 0.01em;
+    }
+
+    /* Ghostty Outlined Buttons */
+    .buttons {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 16px;
+      margin-bottom: 22px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 9px 32px;
+      font-size: 15px;
+      font-weight: 500;
+      border-radius: 6px;
+      color: var(--gray-9);
+      background: transparent;
+      cursor: pointer;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+    .btn-brand {
+      border: 1px solid var(--brand);
+    }
+    .btn-brand:hover {
+      background-color: var(--brand);
+      color: #ffffff;
+    }
+    .btn-neutral {
+      border: 1px solid var(--gray-3);
+    }
+    .btn-neutral:hover {
+      background-color: var(--gray-3);
+      color: #ffffff;
+    }
+
+    /* Minimal Install Command Bar */
+    .install-bar {
+      width: 100%;
+      max-width: 620px;
+      background: var(--gray-1);
+      border: 1px solid var(--gray-2);
+      border-radius: 6px;
+      padding: 6px 8px 6px 14px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      transition: border-color 0.2s ease;
+    }
+    .install-bar .prompt {
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--brand-hi);
+      font-weight: 700;
+      user-select: none;
+    }
+    .install-bar code {
+      flex: 1;
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--gray-8);
+      white-space: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .install-bar code::-webkit-scrollbar { display: none; }
+
+    .copy-btn {
+      flex-shrink: 0;
+      border: 1px solid var(--gray-3);
+      background: transparent;
+      color: var(--gray-7);
+      font-family: var(--sans);
+      font-size: 12px;
+      padding: 4px 12px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: background-color 0.14s, color 0.14s, border-color 0.14s;
+    }
+    .copy-btn:hover {
+      background: var(--gray-2);
+      color: var(--gray-9);
+    }
+    .copy-btn.copied {
+      border-color: var(--ok);
+      color: var(--ok);
+    }
+
+    .src-row {
+      margin-top: 10px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--gray-4);
+    }
+    .src-btn {
+      border: none;
+      background: none;
+      color: var(--gray-5);
+      font-size: 12px;
+      font-family: var(--sans);
+      cursor: pointer;
+      padding: 2px 4px;
+      transition: color 0.14s;
+    }
+    .src-btn:hover { color: var(--gray-9); }
+    .src-btn.active {
+      color: var(--gray-9);
+      text-decoration: underline;
+      text-underline-offset: 4px;
+      text-decoration-color: var(--brand);
+    }
+
+    @media (max-width: 820px) {
+      .term-body { height: 300px; }
+    }
+    @media (max-width: 560px) {
+      .term-body { height: 236px; }
+      .btn { padding: 8px 22px; font-size: 14px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="terminal" id="terminal">
+      <div class="term-header">
+        <div></div>
+        <div class="term-title">apt-ohos</div>
+        <!-- Authentic HarmonyOS PC Top-Right Window Controls: Maximize/Restore, Minimize, Close -->
+        <div class="hmos-controls">
+          <button class="hmos-btn" id="btn-max" type="button" title="最大化 / 还原" aria-label="最大化或还原">
+            <svg id="icon-max" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3.2 6.8V4.2a1 1 0 0 1 1-1h2.6" />
+              <path d="M12.8 9.2v2.6a1 1 0 0 1-1 1H9.2" />
+            </svg>
+          </button>
+          <button class="hmos-btn" id="btn-min" type="button" title="最小化" aria-label="最小化">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <line x1="3.4" y1="8" x2="12.6" y2="8" />
+            </svg>
+          </button>
+          <button class="hmos-btn close" id="btn-close" type="button" title="关闭" aria-label="关闭">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <line x1="3.8" y1="3.8" x2="12.2" y2="12.2" />
+              <line x1="12.2" y1="3.8" x2="3.8" y2="12.2" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="term-body" id="term-body">
+        <canvas id="star-canvas" aria-label="apt-ohos HarmonyOS Star Ring animated ASCII art"></canvas>
+        <button class="pause-btn" id="pause-btn" type="button">Pause</button>
+      </div>
+    </div>
+
+    <p class="tagline">面向鸿蒙 PC 的原生 APT 包管理器。</p>
+
+    <div class="buttons">
+      <button class="btn btn-brand" id="install-btn" type="button">一键安装</button>
+      <a class="btn btn-neutral" href="https://github.com/HanversionOvO/ohos-apt" target="_blank" rel="noopener">GitHub</a>
+      <a class="btn btn-neutral" href="https://github.com/HanversionOvO/ohos-apt/releases" target="_blank" rel="noopener">Releases</a>
+    </div>
+
+    <div class="install-bar" id="install-bar">
+      <span class="prompt">$</span>
+      <code id="install-cmd">curl -fsSL https://apt.ohos.wiki/install.sh | bash</code>
+      <button class="copy-btn" id="copy-btn" type="button">复制</button>
+    </div>
+    <div class="src-row">
+      <button class="src-btn active" data-src="mirror" type="button">apt.ohos.wiki</button>
+      <span>·</span>
+      <button class="src-btn" data-src="github" type="button">GitHub</button>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      /* =====================================================================
+         HarmonyOS Star Ring (鸿蒙星环) × APT-OHOS Volumetric ASCII Shader
+         High-density HiDPI Canvas ASCII Renderer @ 60fps
+         ===================================================================== */
+      const canvas = document.getElementById("star-canvas");
+      const termBody = document.getElementById("term-body");
+      const pauseBtn = document.getElementById("pause-btn");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Crisp 6-row geometric ASCII art for "APT-OHOS" embedded in the Star Ring core
+      const LOGO = [
+        "    ___    ____  ______      ____  __  ______  _____",
+        "   /   |  / __ \\/_  __/     / __ \\/ / / / __ \\/ ___/",
+        "  / /| | / /_/ / / /_______/ / / / /_/ / / / /\\__ \\ ",
+        " / ___ |/ ____/ / /_______/ /_/ / __  / /_/ /___/ / ",
+        "/_/  |_/_/     /_/        \\____/_/ /_/\\____//____/  "
+      ];
+      const LOGO_W = LOGO[0].length;
+      const LOGO_H = LOGO.length;
+
+      // Ultra-smooth cosmic volumetric ASCII ramp (no harsh caret ticks)
+      const RAMP = " .·,:;-~=+*oO#%@";
+      const RLEN = RAMP.length - 1;
+
+      // Deterministic starfield particles in background cosmos
+      const STARS = [];
+      for (let i = 0; i < 64; i++) {
+        const s1 = Math.sin(i * 127.1 + 311.7) * 43758.5453;
+        const s2 = Math.sin(i * 269.5 + 183.3) * 43758.5453;
+        const s3 = Math.sin(i * 419.2 + 97.1) * 43758.5453;
+        STARS.push({
+          x: (s1 - Math.floor(s1)) * 2 - 1,
+          y: (s2 - Math.floor(s2)) * 2 - 1,
+          phase: (s3 - Math.floor(s3)) * Math.PI * 2,
+          speed: 0.7 + ((i * 37) % 10) * 0.14
+        });
+      }
+
+      // 3D Orbital Star Particles cruising along the tilted HarmonyOS Star Ring
+      const ORBITERS = [];
+      for (let i = 0; i < 110; i++) {
+        const u = (i / 110) * Math.PI * 2;
+        const jitter = Math.sin(i * 91.7) * 0.085;
+        const rad = 1.0 + jitter;
+        const speed = 0.55 + (i % 5) * 0.11;
+        const bright = 0.55 + ((i * 53) % 100) / 220;
+        ORBITERS.push({ u, rad, speed, bright, ch: i % 7 === 0 ? "*" : (i % 3 === 0 ? "+" : "·") });
+      }
+
+      let cssW = 840, cssH = 368, dpr = 1;
+      let cols = 122, rows = 36, cellW = 6.8, cellH = 10.2, fontSize = 10;
+
+      function resize() {
+        const rect = termBody.getBoundingClientRect();
+        cssW = Math.max(320, Math.floor(rect.width));
+        cssH = Math.max(200, Math.floor(rect.height));
+        dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.floor(cssW * dpr);
+        canvas.height = Math.floor(cssH * dpr);
+
+        // Adaptive crisp monospace grid density
+        fontSize = cssW < 520 ? 7.2 : (cssW < 740 ? 8.8 : 10.2);
+        cellW = fontSize * 0.625;
+        cellH = fontSize * 1.06;
+        cols = Math.floor(cssW / cellW);
+        rows = Math.floor(cssH / cellH);
+      }
+      resize();
+      window.addEventListener("resize", resize);
+
+      // Subtle interactive mouse tilt
+      let targetMx = 0, targetMy = 0, mx = 0, my = 0;
+      termBody.addEventListener("mousemove", function (e) {
+        const r = termBody.getBoundingClientRect();
+        targetMx = ((e.clientX - r.left) / r.width - 0.5) * 2;
+        targetMy = ((e.clientY - r.top) / r.height - 0.5) * 2;
+      });
+      termBody.addEventListener("mouseleave", function () {
+        targetMx = 0; targetMy = 0;
+      });
+
+      // Map volumetric energy [0..1] + heat [0..1] to HarmonyOS / Ghostty luminous blue-white RGB
+      function starColor(e, heat) {
+        const c = Math.min(1, e);
+        // Deep royal indigo -> Ghostty electric cobalt (#3551f3) -> HarmonyOS ice-cyan -> pure white flare
+        let r, g, b;
+        if (c < 0.42) {
+          const k = c / 0.42;
+          r = 18 + k * 35;
+          g = 24 + k * 57;
+          b = 62 + k * 181;
+        } else if (c < 0.78) {
+          const k = (c - 0.42) / 0.36;
+          r = 53 + k * 95;
+          g = 81 + k * 124;
+          b = 243 + k * 12;
+        } else {
+          const k = (c - 0.78) / 0.22;
+          r = 148 + k * 107;
+          g = 205 + k * 50;
+          b = 255;
+        }
+        if (heat > 0) {
+          r = Math.min(255, r + heat * 90);
+          g = Math.min(255, g + heat * 75);
+          b = 255;
+        }
+        return "rgb(" + (r | 0) + "," + (g | 0) + "," + (b | 0) + ")";
+      }
+
+      let t = 0.8;
+      let paused = false;
+
+      // Reusable cell buffer for foreground 3D orbital particles
+      let fgChar = null;
+      let fgCol = null;
+
+      function render() {
+        mx += (targetMx - mx) * 0.06;
+        my += (targetMy - my) * 0.06;
+
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.fillStyle = "#0f0f11";
+        ctx.fillRect(0, 0, cssW, cssH);
+
+        ctx.font = "600 " + fontSize + "px " + getComputedStyle(document.documentElement).getPropertyValue("--mono");
+        ctx.textBaseline = "top";
+
+        const padX = (cssW - cols * cellW) * 0.5;
+        const padY = (cssH - rows * cellH) * 0.5;
+
+        const total = cols * rows;
+        if (!fgChar || fgChar.length !== total) {
+          fgChar = new Array(total);
+          fgCol = new Array(total);
+        }
+        fgChar.fill("");
+
+        // Coordinate scale so the HarmonyOS Star Ring spans majestically across the terminal
+        const aspect = (cols * cellW) / (rows * cellH);
+        const scaleY = 1.18;
+        const scaleX = scaleY * aspect;
+
+        // 1) Pre-project 3D Tilted Secondary Orbital Star Ring particles (front vs back Z-sorted!)
+        const tiltX = 1.18 + Math.sin(t * 0.42) * 0.08 + my * 0.16;
+        const tiltZ = -0.34 + Math.cos(t * 0.35) * 0.07 + mx * 0.12;
+        const cTx = Math.cos(tiltX), sTx = Math.sin(tiltX);
+        const cTz = Math.cos(tiltZ), sTz = Math.sin(tiltZ);
+
+        // Store background orbiters in separate map
+        const bgEnergy = new Float32Array(total);
+        const bgHeat = new Float32Array(total);
+
+        for (let i = 0; i < ORBITERS.length; i++) {
+          const o = ORBITERS[i];
+          const ang = o.u + t * o.speed;
+          const ox = Math.cos(ang) * 1.62 * o.rad;
+          const oz = Math.sin(ang) * 1.62 * o.rad;
+          const oy = Math.sin(ang * 3 + t) * 0.03;
+
+          // Tilt around X then Z
+          const y1 = oy * cTx - oz * sTx;
+          const z1 = oy * sTx + oz * cTx;
+          const x2 = ox * cTz - y1 * sTz;
+          const y2 = ox * sTz + y1 * cTz;
+
+          // Perspective projection
+          const persp = 3.8 / (3.8 - z1);
+          const sx = x2 * persp;
+          const sy = y2 * persp;
+
+          const col = Math.floor(((sx / scaleX) * 0.5 + 0.5) * cols);
+          const row = Math.floor((0.5 - (sy / scaleY) * 0.5) * rows);
+          if (col < 0 || col >= cols || row < 0 || row >= rows) continue;
+          const idx = row * cols + col;
+
+          // Traveling orbital comet boost
+          const comet = Math.pow(Math.max(0, Math.cos(ang - t * 1.35)), 6);
+          const lum = Math.min(1, o.bright * (0.48 + 0.52 * (z1 + 1.6) / 3.2) + comet * 0.58);
+
+          if (z1 > 0.12) {
+            // Foreground pass sweeps gracefully IN FRONT of the star ring & below logo
+            fgChar[idx] = comet > 0.42 ? "*" : o.ch;
+            fgCol[idx] = starColor(lum, comet * 0.72);
+          } else {
+            if (lum > bgEnergy[idx]) {
+              bgEnergy[idx] = lum * 0.78;
+              bgHeat[idx] = comet * 0.38;
+            }
+          }
+        }
+
+        // 2) Subtle deep cosmos starfield
+        for (let i = 0; i < STARS.length; i++) {
+          const st = STARS[i];
+          const col = Math.floor(((st.x * 0.5 + 0.5)) * cols);
+          const row = Math.floor(((st.y * 0.5 + 0.5)) * rows);
+          if (col < 0 || col >= cols || row < 0 || row >= rows) continue;
+          const idx = row * cols + col;
+          const tw = 0.10 + 0.20 * (0.5 + 0.5 * Math.sin(t * st.speed + st.phase));
+          if (tw > bgEnergy[idx]) bgEnergy[idx] = tw;
+        }
+
+        // Primary HarmonyOS Star Ring (鸿蒙主星环) parameters
+        const ringR = 0.94;
+        const flareA1 = t * 0.92;            // Primary brilliant starlight comet
+        const flareA2 = flareA1 + Math.PI;   // Balanced opposite sapphire crescent
+        const flareA3 = -t * 0.58 + 1.1;     // Subtle counter-drifting star node
+
+        // Centered APT-OHOS block logo coordinates
+        const logoTop = Math.floor((rows - LOGO_H) * 0.5);
+        const logoLeft = Math.floor((cols - LOGO_W) * 0.5);
+        const logoSweepX = Math.cos(flareA1) * 0.65;
+
+        // 3) Evaluate full volumetric HarmonyOS Star Ring field per ASCII cell
+        for (let row = 0; row < rows; row++) {
+          const py = (0.5 - (row + 0.5) / rows) * 2.0 * scaleY;
+          const drawY = padY + row * cellH;
+
+          for (let col = 0; col < cols; col++) {
+            const px = ((col + 0.5) / cols - 0.5) * 2.0 * scaleX;
+            const drawX = padX + col * cellW;
+            const idx = row * cols + col;
+
+            // --- Layer A: Foreground 3D Orbital Ring Spark (passes cleanly in front!) ---
+            const onLogoChar = (row >= logoTop && row < logoTop + LOGO_H && col >= logoLeft && col < logoLeft + LOGO_W);
+            if (fgChar[idx] && !onLogoChar) {
+              ctx.fillStyle = fgCol[idx];
+              ctx.fillText(fgChar[idx], drawX, drawY);
+              continue;
+            }
+
+            // --- Layer B: Crisp Centered "APT-OHOS" Emblem in the eye of the Star Ring ---
+            if (onLogoChar) {
+              const lx = col - logoLeft;
+              const ch = LOGO[row - logoTop][lx];
+              if (ch !== " ") {
+                const nxLogo = (lx / LOGO_W) * 2 - 1;
+                const shimmer = Math.exp(-Math.pow((nxLogo - logoSweepX) * 2.2, 2));
+                // Highlight the connecting "-" bridge in electric HarmonyOS/Ghostty blue
+                const isBridge = (row - logoTop === 2 || row - logoTop === 3) && lx >= 21 && lx <= 27;
+                if (isBridge) {
+                  ctx.fillStyle = starColor(0.70 + shimmer * 0.28, shimmer * 0.55);
+                } else {
+                  const g = Math.floor(220 + shimmer * 35);
+                  const r = Math.floor(208 + shimmer * 47);
+                  ctx.fillStyle = "rgb(" + r + "," + g + ",255)";
+                }
+                ctx.fillText(ch, drawX, drawY);
+                continue;
+              }
+            }
+
+            // Smooth feathered pill mask strictly hugging APT-OHOS (zero hard rectangular cut!)
+            const dxPill = Math.max(0, Math.abs(col - (cols - 1) * 0.5) - LOGO_W * 0.48) / 4.2;
+            const dyPill = Math.max(0, Math.abs(row - (rows - 1) * 0.5) - LOGO_H * 0.44) / 2.2;
+            const pillDist2 = dxPill * dxPill + dyPill * dyPill;
+            const logoFeather = 1.0 - 0.86 * Math.exp(-pillDist2 * 1.45);
+
+            // Slight interactive parallax shift for the cosmic star ring
+            const rx = px - mx * 0.08;
+            const ry = py + my * 0.06;
+            const r = Math.hypot(rx, ry);
+            const ang = Math.atan2(ry, rx);
+
+            // Organic HarmonyOS energy breathing along the ring
+            const ripple =
+              Math.sin(ang * 3.0 - t * 1.45) * 0.018 +
+              Math.cos(ang * 5.0 + t * 1.90) * 0.011;
+            const dRing = Math.abs(r - (ringR + ripple));
+
+            // 1. Primary HarmonyOS Star Ring (tight core + volumetric cosmic corona)
+            const dAng1 = Math.atan2(Math.sin(ang - flareA1), Math.cos(ang - flareA1));
+            const dAng2 = Math.atan2(Math.sin(ang - flareA2), Math.cos(ang - flareA2));
+            const dAng3 = Math.atan2(Math.sin(ang - flareA3), Math.cos(ang - flareA3));
+
+            // Comet tail (trailing behind flareA1 smoothly)
+            const tail1 = dAng1 < 0 ? Math.exp(dAng1 * 1.50) : Math.exp(-dAng1 * 5.0);
+            const flare1 = Math.exp(-dAng1 * dAng1 * 16.0);
+            const flare2 = Math.exp(-dAng2 * dAng2 * 3.0) * 0.58;
+            const flare3 = Math.exp(-dAng3 * dAng3 * 12.0) * 0.40;
+
+            const ringWidth = 0.044 + tail1 * 0.024 + flare1 * 0.026;
+            const coreGlow = Math.exp(-Math.pow(dRing / ringWidth, 2.0));
+            const haloGlow = Math.exp(-dRing * 5.6) * (0.28 + 0.44 * tail1 + 0.25 * flare2);
+
+            let energy = coreGlow * (0.60 + 0.52 * tail1 + 0.30 * flare2 + flare3) + haloGlow;
+            let heat = coreGlow * (flare1 * 0.96 + tail1 * 0.30);
+
+            // 2. Smooth 3D Tilted Elliptical Orbital Ring (continuous translucent cosmic ribbon)
+            const ex = rx * cTz + ry * sTz;
+            const ey = (-rx * sTz + ry * cTz) / Math.max(0.24, Math.abs(cTx));
+            const er = Math.hypot(ex, ey);
+            const eDist = Math.abs(er - 1.62);
+            const eAng = Math.atan2(ey, ex);
+            const eWave = 0.5 + 0.5 * Math.sin(eAng * 4.0 - t * 1.7);
+            const eComet = Math.exp(-Math.pow(Math.atan2(Math.sin(eAng - t * 1.15), Math.cos(eAng - t * 1.15)), 2) * 5.5);
+            const ribbon = Math.exp(-Math.pow(eDist / 0.088, 2.0)) * (0.34 + 0.34 * eWave + 0.45 * eComet);
+            if (ribbon > energy) {
+              energy = ribbon;
+              heat = Math.max(heat, ribbon * eComet * 0.65);
+            }
+
+            // 3. Outer delicate precision HarmonyOS compass halo arc
+            const dOuter = Math.abs(r - 1.16);
+            if (dOuter < 0.032) {
+              const seg = Math.sin(ang * 12.0 + t * 0.65);
+              if (seg > 0.32) {
+                const outerE = Math.exp(-Math.pow(dOuter / 0.018, 2.0)) * 0.36 * ((seg - 0.32) / 0.68);
+                energy = Math.max(energy, outerE);
+              }
+            }
+
+            // Apply silky Gaussian feather behind APT-OHOS
+            energy *= logoFeather;
+            heat *= logoFeather;
+
+            // Combine with background 3D orbiters & starfield
+            if (bgEnergy[idx] > energy) {
+              energy = bgEnergy[idx];
+              heat = Math.max(heat, bgHeat[idx]);
+            }
+
+            if (energy < 0.065) continue;
+
+            const clamped = Math.min(1, energy);
+            const chIdx = Math.min(RLEN, Math.max(1, Math.floor(clamped * RLEN)));
+            ctx.fillStyle = starColor(clamped, heat);
+            ctx.fillText(RAMP[chIdx], drawX, drawY);
+          }
+        }
+      }
+
+      let lastTs = 0;
+      function tick(ts) {
+        if (!paused && ts - lastTs > 28) {
+          t += 0.032;
+          render();
+          lastTs = ts;
+        }
+        requestAnimationFrame(tick);
+      }
+      render();
+      requestAnimationFrame(tick);
+
+      pauseBtn.addEventListener("click", function () {
+        paused = !paused;
+        pauseBtn.textContent = paused ? "Play" : "Pause";
+      });
+
+      /* HarmonyOS Window Controls Interactive Micro-Interactions */
+      const terminal = document.getElementById("terminal");
+      const btnMax = document.getElementById("btn-max");
+      const iconMax = document.getElementById("icon-max");
+      const btnMin = document.getElementById("btn-min");
+      const btnClose = document.getElementById("btn-close");
+      let expanded = false;
+
+      btnMax.addEventListener("click", function () {
+        expanded = !expanded;
+        terminal.classList.toggle("expanded", expanded);
+        // Swap between HarmonyOS outward maximize corners and inward restore corners
+        iconMax.innerHTML = expanded
+          ? '<path d="M6.8 3.2v2.6a1 1 0 0 1-1 1H3.2"/><path d="M9.2 12.8v-2.6a1 1 0 0 1 1-1h2.6"/>'
+          : '<path d="M3.2 6.8V4.2a1 1 0 0 1 1-1h2.6"/><path d="M12.8 9.2v2.6a1 1 0 0 1-1 1H9.2"/>';
+        setTimeout(resize, 260);
+      });
+      btnMin.addEventListener("click", function () {
+        paused = !paused;
+        pauseBtn.textContent = paused ? "Play" : "Pause";
+      });
+      btnClose.addEventListener("click", function () {
+        t += 1.6;
+        render();
+      });
+
+      /* Source Switch & Copy */
+      const cmds = {
+        mirror: "curl -fsSL https://apt.ohos.wiki/install.sh | bash",
+        github: "curl -fsSL https://raw.githubusercontent.com/HanversionOvO/ohos-apt/main/install.sh | bash"
+      };
+      const installCmd = document.getElementById("install-cmd");
+      const copyBtn = document.getElementById("copy-btn");
+      const installBtn = document.getElementById("install-btn");
+      const installBar = document.getElementById("install-bar");
+
+      document.querySelectorAll(".src-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          document.querySelectorAll(".src-btn").forEach(function (b) { b.classList.remove("active"); });
+          btn.classList.add("active");
+          installCmd.textContent = cmds[btn.dataset.src] || cmds.mirror;
+        });
+      });
+
+      function markCopied() {
+        copyBtn.textContent = "已复制";
+        copyBtn.classList.add("copied");
+        installBar.style.borderColor = "var(--brand)";
+        clearTimeout(copyBtn._t);
+        copyBtn._t = setTimeout(function () {
+          copyBtn.textContent = "复制";
+          copyBtn.classList.remove("copied");
+          installBar.style.borderColor = "";
+        }, 1600);
+      }
+      function doCopy() {
+        const text = installCmd.textContent.trim();
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(markCopied).catch(function () { fallbackCopy(text); });
+        } else {
+          fallbackCopy(text);
+        }
+      }
+      function fallbackCopy(text) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); markCopied(); } catch (_) {}
+        document.body.removeChild(ta);
+      }
+
+      copyBtn.addEventListener("click", doCopy);
+      installBtn.addEventListener("click", doCopy);
+    })();
+  </script>
+</body>
+</html>

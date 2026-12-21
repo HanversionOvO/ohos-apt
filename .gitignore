@@ -1,0 +1,22 @@
+# Build & release artifacts (upload dist/* to GitHub Releases)
+dist/
+tui/dist/
+tui/node_modules/
+rust-tools/target/
+cli/*.o
+cli/apt-ohos
+static-rt/*.o
+static-rt/ld-static-apt-ohos.so
+wm-bridge/*.o
+wm-bridge/apt-ohos-wm-bridge
+website/.wrangler/
+
+# Closed-source HarmonyOS HAP source (kept local only)
+gui-hap/
+
+*.hap
+*.o
+*.pyc
+*.tmp
+__pycache__/
+.DS_Store

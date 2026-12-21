@@ -1,0 +1,388 @@
+--- a/sysdeps/unix/sysv/linux/epoll_pwait.c
++++ b/sysdeps/unix/sysv/linux/epoll_pwait.c
+@@ -17,12 +17,26 @@
+ 
+ #include <errno.h>
+ #include <signal.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <time.h>
+ #include <unistd.h>
+ #include <sys/epoll.h>
+ 
+ #include <sysdep-cancel.h>
+ #include <sys/syscall.h>
+ 
++extern int __ohos_epoll_filter (int epfd, struct epoll_event *evs, int n,
++				bool *saw_ghost);
++
++static int64_t
++now_ms (void)
++{
++  struct timespec ts;
++  __clock_gettime (CLOCK_MONOTONIC, &ts);
++  return ts.tv_sec * (int64_t) 1000 + ts.tv_nsec / 1000000;
++}
++
+ /* Wait for events on an epoll instance "epfd". Returns the number of
+    triggered events returned in "events" buffer. Or -1 in case of
+    error with the "errno" variable set to the specific error code. The
+@@ -37,7 +51,29 @@
+ 		 int maxevents, int timeout,
+ 		 const sigset_t *set)
+ {
+-  return SYSCALL_CANCEL (epoll_pwait, epfd, events, maxevents,
+-			 timeout, set, __NSIG_BYTES);
++  int64_t deadline = 0;
++  if (timeout >= 0)
++    deadline = now_ms () + timeout;
++  for (;;)
++    {
++      int ret = SYSCALL_CANCEL (epoll_pwait, epfd, events, maxevents,
++				timeout, set, __NSIG_BYTES);
++      if (ret <= 0)
++	return ret;
++      /* OHOS: drop ghost events of ONESHOT registrations the HongMeng
++	 kernel failed to disarm; if everything delivered was a ghost,
++	 keep waiting for the remaining timeout instead of returning an
++	 empty batch right away (which would spin the caller at 100% CPU).  */
++      bool saw_ghost = false;
++      int kept = __ohos_epoll_filter (epfd, events, ret, &saw_ghost);
++      if (kept > 0 || !saw_ghost)
++	return kept;
++      if (timeout < 0)
++	continue;
++      int64_t remaining = deadline - now_ms ();
++      if (remaining <= 0)
++	return 0;
++      timeout = remaining > INT32_MAX ? INT32_MAX : (int) remaining;
++    }
+ }
+ libc_hidden_def (epoll_pwait)
+--- a/sysdeps/unix/sysv/linux/close.c
++++ b/sysdeps/unix/sysv/linux/close.c
+@@ -20,11 +20,18 @@
+ #include <sysdep-cancel.h>
+ #include <not-cancel.h>
+ 
++extern void __ohos_epoll_forget_fd (int fd);
++
+ /* Close the file descriptor FD.  */
+ int
+ __close (int fd)
+ {
+-  return SYSCALL_CANCEL (close, fd);
++  int ret = SYSCALL_CANCEL (close, fd);
++  /* OHOS: the kernel dropped any epoll registrations of FD; mirror that in
++     the ONESHOT bookkeeping (see ohos-epoll-oneshot.c).  */
++  if (ret == 0)
++    __ohos_epoll_forget_fd (fd);
++  return ret;
+ }
+ libc_hidden_def (__close)
+ strong_alias (__close, __libc_close)
+--- a/sysdeps/unix/sysv/linux/syscalls.list
++++ b/sysdeps/unix/sysv/linux/syscalls.list
+@@ -7,7 +7,6 @@
+ create_module	EXTRA	create_module	3	__compat_create_module	create_module@GLIBC_2.0:GLIBC_2.23
+ delete_module	EXTRA	delete_module	3	delete_module
+ epoll_create1	EXTRA	epoll_create1	i:i	epoll_create1
+-epoll_ctl	EXTRA	epoll_ctl	i:iiip	epoll_ctl
+ eventfd		EXTRA	eventfd2	i:ii	eventfd
+ execve		-	execve		i:spp	__execve	execve
+ flock		-	flock		i:ii	__flock		flock
+--- a/sysdeps/unix/sysv/linux/Makefile
++++ b/sysdeps/unix/sysv/linux/Makefile
+@@ -67,9 +67,11 @@
+   closefrom_fallback \
+   convert_scm_timestamps \
+   epoll_create \
++  epoll_ctl \
+   epoll_pwait \
+   epoll_pwait2 \
+   epoll_wait \
++  ohos-epoll-oneshot \
+   eventfd \
+   eventfd_read \
+   eventfd_write \
+--- /dev/null
++++ b/sysdeps/unix/sysv/linux/epoll_ctl.c
+@@ -0,0 +1,21 @@
++/* OHOS: epoll_ctl wrapper with ONESHOT bookkeeping for the HongMeng kernel
++   (see ohos-epoll-oneshot.c).  */
++
++#include <sys/epoll.h>
++#include <sysdep-cancel.h>
++#include <sys/syscall.h>
++
++extern void __ohos_epoll_note_ctl (int epfd, int op, int fd,
++				   const struct epoll_event *ev);
++
++libc_hidden_proto (epoll_ctl)
++
++int
++epoll_ctl (int epfd, int op, int fd, struct epoll_event *event)
++{
++  int ret = INLINE_SYSCALL_CALL (epoll_ctl, epfd, op, fd, event);
++  if (ret == 0)
++    __ohos_epoll_note_ctl (epfd, op, fd, event);
++  return ret;
++}
++libc_hidden_def (epoll_ctl)
+--- /dev/null
++++ b/sysdeps/unix/sysv/linux/ohos-epoll-oneshot.c
+@@ -0,0 +1,254 @@
++/* OHOS: emulate EPOLLONESHOT disarm for the HongMeng kernel.
++
++   The HongMeng kernel does not disarm EPOLLONESHOT registrations on
++   FIFO/TTY write ends after delivering an event, so EPOLLOUT keeps being
++   delivered ("ghost" events) and applications spin at 100% CPU re-seeing
++   them.
++
++   Emulation strategy: whenever an event is delivered for a registration
++   known to be ONESHOT, additionally disarm it kernel-side with
++   EPOLL_CTL_MOD events=0 (the HongMeng kernel honours that, unlike the
++   automatic disarm).  Applications re-arm with EPOLL_CTL_MOD as usual,
++   which may happen through a raw syscall we cannot observe; such a re-arm
++   simply makes the kernel fire again, and the next delivery is treated as
++   a fresh arm.
++
++   Registrations made through the epoll_ctl wrapper are recorded directly.
++   Applications may also register fds through raw syscalls that bypass libc;
++   such registrations are discovered lazily: when a pure-EPOLLOUT event
++   arrives with an unknown data value, the registration is resolved through
++   /proc/self/fdinfo/<epfd> and, if it is ONESHOT, learned into the registry.
++
++   The registry is keyed by (epfd, fd) for epoll_ctl bookkeeping and looked
++   up by (epfd, data) when filtering events, which can be ambiguous if two
++   registrations share the same user data value; the first match wins.
++   Entries are dropped when fds are closed (see __close) so that recycled
++   fd numbers cannot match stale entries.  */
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/epoll.h>
++#include <libc-lock.h>
++#include <not-cancel.h>
++#include <sysdep.h>
++
++/* Per-registration state.  */
++struct ohos_oneshot_reg
++{
++  int epfd;
++  int fd;
++  uint64_t data;
++  uint32_t events;
++  bool armed;      /* an event is pending delivery under ONESHOT semantics */
++  bool mod0_ok;    /* kernel accepted our events=0 disarm (else ghosts may
++                      keep coming and are dropped on sight) */
++  bool learned;    /* discovered via /proc/self/fdinfo (raw-syscall ADD) */
++  struct ohos_oneshot_reg *next;
++};
++
++static struct ohos_oneshot_reg *regs;
++__libc_lock_define_initialized (static, regs_lock);
++
++static struct ohos_oneshot_reg *
++find_by_fd (int epfd, int fd)
++{
++  for (struct ohos_oneshot_reg *r = regs; r != NULL; r = r->next)
++    if (r->epfd == epfd && r->fd == fd)
++      return r;
++  return NULL;
++}
++
++static struct ohos_oneshot_reg *
++find_by_data (int epfd, uint64_t data)
++{
++  for (struct ohos_oneshot_reg *r = regs; r != NULL; r = r->next)
++    if (r->epfd == epfd && r->data == data)
++      return r;
++  return NULL;
++}
++
++static void
++unlink_reg (struct ohos_oneshot_reg *r, struct ohos_oneshot_reg **link)
++{
++  *link = r->next;
++  free (r);
++}
++
++/* Kernel-side ONESHOT disarm: events=0 silences the registration until the
++   application re-arms it.  Deliberately a raw syscall: must not go through
++   our own epoll_ctl hook (a zero mask would drop the registry entry).  */
++static bool
++kernel_disarm (int epfd, int fd, uint64_t data)
++{
++  struct epoll_event ev;
++  ev.events = 0;
++  ev.data.u64 = data;
++  return INLINE_SYSCALL_CALL (epoll_ctl, epfd, EPOLL_CTL_MOD, fd, &ev) == 0;
++}
++
++/* Record a successful epoll_ctl().  Only ONESHOT registrations need
++   tracking; DEL, and ADD/MOD without ONESHOT, drop any existing entry.  */
++void
++__ohos_epoll_note_ctl (int epfd, int op, int fd, const struct epoll_event *ev)
++{
++  __libc_lock_lock (regs_lock);
++  if (op == EPOLL_CTL_DEL || ev == NULL || !(ev->events & EPOLLONESHOT))
++    {
++      struct ohos_oneshot_reg **link = &regs;
++      while (*link != NULL && ((*link)->epfd != epfd || (*link)->fd != fd))
++	link = &(*link)->next;
++      if (*link != NULL)
++	unlink_reg (*link, link);
++    }
++  else
++    {
++      struct ohos_oneshot_reg *r = find_by_fd (epfd, fd);
++      if (r == NULL)
++	{
++	  r = malloc (sizeof (*r));
++	  if (r == NULL)
++	    goto out;
++	  r->epfd = epfd;
++	  r->fd = fd;
++	  r->next = regs;
++	  regs = r;
++	}
++      r->events = ev->events;
++      r->data = ev->data.u64;
++      r->armed = true;
++      r->mod0_ok = false;
++      r->learned = false;
++    }
++out:
++  __libc_lock_unlock (regs_lock);
++}
++
++/* Look up an unknown (epfd, data) registration in /proc/self/fdinfo/<epfd>
++   and, if it is ONESHOT, learn it into the registry.  Called only for
++   pure-EPOLLOUT events, which is the shape the HongMeng ghost takes.  */
++static void
++learn_from_fdinfo (int epfd, uint64_t data)
++{
++  char path[64];
++  __snprintf (path, sizeof path, "/proc/self/fdinfo/%d", epfd);
++  int fd = __open_nocancel (path, O_RDONLY);
++  if (fd < 0)
++    return;
++  char buf[16384];
++  ssize_t off = 0, n;
++  while ((n = __read_nocancel (fd, buf + off, sizeof (buf) - 1 - off)) > 0
++	 && off < (ssize_t) sizeof (buf) - 1)
++    off += n;
++  __close_nocancel (fd);
++  if (off <= 0)
++    return;
++  buf[off] = '\0';
++
++  /* Lines look like:
++       tfd:        5 events: 4000001c data:  800007e88f47800  pos:0 ...  */
++  for (char *line = buf; line != NULL && *line != '\0';)
++    {
++      char *nl = strchr (line, '\n');
++      if (nl != NULL)
++	*nl = '\0';
++      int tfd;
++      unsigned int mask;
++      unsigned long long d;
++      if (strncmp (line, "tfd:", 4) == 0
++	  && sscanf (line + 4, "%d events: %x data: %llx", &tfd, &mask, &d) == 3
++	  && d == (unsigned long long) data)
++	{
++	  struct ohos_oneshot_reg *r = find_by_data (epfd, data);
++	  if (r == NULL)
++	    {
++	      r = malloc (sizeof (*r));
++	      if (r == NULL)
++		break;
++	      r->epfd = epfd;
++	      r->fd = tfd;
++	      r->data = data;
++	      r->next = regs;
++	      regs = r;
++	    }
++	  r->events = mask;
++	  r->learned = true;
++	  if (mask & EPOLLONESHOT)
++	    {
++	      r->armed = true;
++	      r->mod0_ok = false;
++	    }
++	  /* Non-ONESHOT entries are a negative cache: known level/edge
++	     registrations are passed through without another fdinfo read.  */
++	  break;
++	}
++      line = nl != NULL ? nl + 1 : NULL;
++    }
++}
++
++/* Drop events that belong to already-disarmed ONESHOT registrations and
++   kernel-disarm registrations on first delivery.  Returns the number of
++   events kept, and sets *saw_ghost if anything was dropped (the wait
++   wrapper then keeps waiting for the remaining timeout).  */
++int
++__ohos_epoll_filter (int epfd, struct epoll_event *evs, int n,
++		     bool *saw_ghost)
++{
++  int kept = 0;
++  *saw_ghost = false;
++  __libc_lock_lock (regs_lock);
++  for (int i = 0; i < n; i++)
++    {
++      struct ohos_oneshot_reg *r = find_by_data (epfd, evs[i].data.u64);
++      if (r == NULL && evs[i].events == EPOLLOUT)
++	{
++	  /* Unknown registration, pure EPOLLOUT: possibly registered
++	     through a raw syscall; discover it via fdinfo.  */
++	  learn_from_fdinfo (epfd, evs[i].data.u64);
++	  r = find_by_data (epfd, evs[i].data.u64);
++	}
++      if (r != NULL && (r->events & EPOLLONESHOT))
++	{
++	  if (r->armed)
++	    {
++	      r->armed = false;
++	      r->mod0_ok = kernel_disarm (epfd, r->fd, r->data);
++	    }
++	  else if (r->mod0_ok)
++	    {
++	      /* A fire while disarmed means the application re-armed
++		 through a path we cannot observe; deliver and disarm
++		 again.  */
++	      r->mod0_ok = kernel_disarm (epfd, r->fd, r->data);
++	    }
++	  else
++	    {
++	      /* Ghost (kernel ignored our disarm): drop it.  */
++	      *saw_ghost = true;
++	      continue;
++	    }
++	}
++      if (kept != i)
++	evs[kept] = evs[i];
++      kept++;
++    }
++  __libc_lock_unlock (regs_lock);
++  return kept;
++}
++
++/* The kernel drops epoll registrations when an fd is closed; mirror that
++   here so a recycled fd or epfd number cannot match a stale entry.  */
++void
++__ohos_epoll_forget_fd (int fd)
++{
++  __libc_lock_lock (regs_lock);
++  struct ohos_oneshot_reg **link = &regs;
++  while (*link != NULL)
++    if ((*link)->fd == fd || (*link)->epfd == fd)
++      unlink_reg (*link, link);
++    else
++      link = &(*link)->next;
++  __libc_lock_unlock (regs_lock);
++}
