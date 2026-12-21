@@ -176,6 +176,60 @@ pub fn is_hap_installed() -> bool {
     stdout.lines().any(|l| l.trim() == BUNDLE_NAME)
 }
 
+pub fn query_installed_hap_version() -> Option<(String, u64)> {
+    let hdc = find_host_tool("hdc")?;
+    let target = ensure_hdc_target().ok()?;
+    let out = Command::new(&hdc)
+        .args(["-t", &target, "shell", &format!("bm dump -n {}", BUNDLE_NAME)])
+        .env("PATH", host_path_env())
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !stdout.contains(BUNDLE_NAME) || stdout.contains("error:") {
+        return None;
+    }
+    let mut best_code: u64 = 0;
+    let mut best_name = String::new();
+    for line in stdout.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("\"versionCode\"") {
+            if let Some(colon) = rest.find(':') {
+                let num_str: String = rest[colon + 1..]
+                    .trim()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(v) = num_str.parse::<u64>() {
+                    if v > best_code {
+                        best_code = v;
+                    }
+                }
+            }
+        } else if let Some(rest) = t.strip_prefix("\"versionName\"") {
+            if let Some(colon) = rest.find(':') {
+                let after = rest[colon + 1..].trim();
+                if let Some(q1) = after.find('"') {
+                    let s = &after[q1 + 1..];
+                    if let Some(q2) = s.find('"') {
+                        let candidate = &s[..q2];
+                        if !candidate.is_empty() {
+                            best_name = candidate.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some((
+        if best_name.is_empty() {
+            "1.0.0".to_string()
+        } else {
+            best_name
+        },
+        best_code,
+    ))
+}
+
 pub fn uninstall_hap(emitter: &EventEmitter) -> Result<(), String> {
     let hdc = find_host_tool("hdc").ok_or_else(|| "未找到 hdc 工具".to_string())?;
     let target = ensure_hdc_target()?;

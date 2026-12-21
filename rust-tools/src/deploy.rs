@@ -22,16 +22,13 @@ pub const RUNTIME_TAR_NAME: &str = "apt-ohos-runtime-arm64.tar.gz";
 pub const UNSIGNED_HAP_NAME: &str = "apt-ohos-display-unsigned.hap";
 
 const DEFAULT_RELEASE_VERSION: &str = "v1.0.0";
-const GITCODE_RELEASE_BASE: &str = "https://gitcode.com/MikannQAQ/ohos-apt/releases/download/v1.0.0";
-const GITHUB_RELEASE_BASE: &str = "https://github.com/HanversionOvO/ohos-apt/releases/download/v1.0.0";
-const SITE_RELEASE_BASE: &str = "https://apt.ohos.wiki/releases/download/v1.0.0";
 
 static PROBED_RELEASE_BASES: OnceLock<Vec<String>> = OnceLock::new();
 
 const RC_BEGIN: &str = "# >>> apt-ohos >>>";
 const RC_END: &str = "# <<< apt-ohos <<<";
 
-const GLIBC_CORE_LIBS: &[&str] = &[
+pub(crate) const GLIBC_CORE_LIBS: &[&str] = &[
     "ld-linux-aarch64.so.1",
     "libc.so.6",
     "libm.so.6",
@@ -87,7 +84,7 @@ pub struct InstallConfig {
     pub force_hap_sign: bool,
 }
 
-fn run_streamed(cmd: &mut Command, emitter: &EventEmitter, prefix: &str) -> Result<(), String> {
+pub(crate) fn run_streamed(cmd: &mut Command, emitter: &EventEmitter, prefix: &str) -> Result<(), String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
@@ -139,8 +136,49 @@ fn run_streamed(cmd: &mut Command, emitter: &EventEmitter, prefix: &str) -> Resu
     Ok(())
 }
 
-fn chmod_mode(p: &Path, mode: u32) {
+pub(crate) fn chmod_mode(p: &Path, mode: u32) {
     let _ = fs::set_permissions(p, fs::Permissions::from_mode(mode));
+}
+
+pub(crate) fn atomic_copy_file(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
+    }
+    let tmp = PathBuf::from(format!("{}.new.{}", dst.display(), std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    fs::copy(src, &tmp).map_err(|e| format!("copy {} -> {}: {}", src.display(), tmp.display(), e))?;
+    chmod_mode(&tmp, mode);
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {}: {}", tmp.display(), dst.display(), e)
+    })?;
+    Ok(())
+}
+
+pub(crate) fn atomic_copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {}", dst.display(), e))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("readdir {}: {}", src.display(), e))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&sp).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&sp).map_err(|e| e.to_string())?;
+            let tmp = PathBuf::from(format!("{}.new.{}", dp.display(), std::process::id()));
+            let _ = fs::remove_file(&tmp);
+            symlink(&target, &tmp).map_err(|e| format!("symlink {}: {}", tmp.display(), e))?;
+            fs::rename(&tmp, &dp).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("rename symlink {}: {}", dp.display(), e)
+            })?;
+        } else if meta.is_dir() {
+            atomic_copy_dir_recursive(&sp, &dp)?;
+        } else {
+            let mode = meta.permissions().mode() & 0o7777;
+            atomic_copy_file(&sp, &dp, if mode == 0 { 0o644 } else { mode })?;
+        }
+    }
+    Ok(())
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
@@ -164,7 +202,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn download_file(url: &str, dest: &Path, emitter: &EventEmitter) -> Result<(), String> {
+pub(crate) fn download_file(url: &str, dest: &Path, emitter: &EventEmitter) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -210,27 +248,11 @@ fn probe_release_origin(base: &str) -> Option<u128> {
     }
 }
 
-fn select_auto_release_bases(emitter: &EventEmitter) -> Vec<String> {
+pub(crate) fn select_release_bases_for_version(ver: &str, emitter: &EventEmitter) -> Vec<String> {
     let pref = env::var("APT_OHOS_SOURCE").unwrap_or_else(|_| "auto".to_string());
-    let ver = env::var("APT_OHOS_VERSION")
-        .ok()
-        .filter(|v| !v.is_empty() && v != "latest")
-        .unwrap_or_else(|| DEFAULT_RELEASE_VERSION.to_string());
-    let gc_base = if ver == DEFAULT_RELEASE_VERSION {
-        GITCODE_RELEASE_BASE.to_string()
-    } else {
-        format!("https://gitcode.com/MikannQAQ/ohos-apt/releases/download/{}", ver)
-    };
-    let gh_base = if ver == DEFAULT_RELEASE_VERSION {
-        GITHUB_RELEASE_BASE.to_string()
-    } else {
-        format!("https://github.com/HanversionOvO/ohos-apt/releases/download/{}", ver)
-    };
-    let site_base = if ver == DEFAULT_RELEASE_VERSION {
-        SITE_RELEASE_BASE.to_string()
-    } else {
-        format!("https://apt.ohos.wiki/releases/download/{}", ver)
-    };
+    let gc_base = format!("https://gitcode.com/MikannQAQ/ohos-apt/releases/download/{}", ver);
+    let gh_base = format!("https://github.com/HanversionOvO/ohos-apt/releases/download/{}", ver);
+    let site_base = format!("https://apt.ohos.wiki/releases/download/{}", ver);
 
     if pref.eq_ignore_ascii_case("gitcode") {
         return vec![gc_base, gh_base, site_base];
@@ -239,38 +261,44 @@ fn select_auto_release_bases(emitter: &EventEmitter) -> Vec<String> {
         return vec![gh_base, gc_base, site_base];
     }
 
+    emitter.log(&format!("正在并行检测 GitCode / GitHub 线路延迟 ({})...", ver));
+    let gc_clone = gc_base.clone();
+    let gh_clone = gh_base.clone();
+    let t_gc = std::thread::spawn(move || probe_release_origin(&gc_clone));
+    let t_gh = std::thread::spawn(move || probe_release_origin(&gh_clone));
+    let gc_ms = t_gc.join().ok().flatten();
+    let gh_ms = t_gh.join().ok().flatten();
+    match (gc_ms, gh_ms) {
+        (Some(g), Some(h)) if g <= h => {
+            emitter.log(&format!("自动选路: GitCode ({}ms) 优先于 GitHub ({}ms)", g, h));
+            vec![gc_base, gh_base, site_base]
+        }
+        (Some(g), Some(h)) => {
+            emitter.log(&format!("自动选路: GitHub ({}ms) 优先于 GitCode ({}ms)", h, g));
+            vec![gh_base, gc_base, site_base]
+        }
+        (Some(g), None) => {
+            emitter.log(&format!("自动选路: GitCode ({}ms) [GitHub 不可达]", g));
+            vec![gc_base, gh_base, site_base]
+        }
+        (None, Some(h)) => {
+            emitter.log(&format!("自动选路: GitHub ({}ms) [GitCode 不可达]", h));
+            vec![gh_base, gc_base, site_base]
+        }
+        (None, None) => {
+            emitter.log("直连测速超时，使用 apt.ohos.wiki -> GitCode -> GitHub 回退顺序");
+            vec![site_base, gc_base, gh_base]
+        }
+    }
+}
+
+fn select_auto_release_bases(emitter: &EventEmitter) -> Vec<String> {
+    let ver = env::var("APT_OHOS_VERSION")
+        .ok()
+        .filter(|v| !v.is_empty() && v != "latest")
+        .unwrap_or_else(|| DEFAULT_RELEASE_VERSION.to_string());
     PROBED_RELEASE_BASES
-        .get_or_init(|| {
-            emitter.log("正在并行检测 GitCode / GitHub 线路延迟...");
-            let gc_clone = gc_base.clone();
-            let gh_clone = gh_base.clone();
-            let t_gc = std::thread::spawn(move || probe_release_origin(&gc_clone));
-            let t_gh = std::thread::spawn(move || probe_release_origin(&gh_clone));
-            let gc_ms = t_gc.join().ok().flatten();
-            let gh_ms = t_gh.join().ok().flatten();
-            match (gc_ms, gh_ms) {
-                (Some(g), Some(h)) if g <= h => {
-                    emitter.log(&format!("自动选路: GitCode ({}ms) 优先于 GitHub ({}ms)", g, h));
-                    vec![gc_base, gh_base, site_base]
-                }
-                (Some(g), Some(h)) => {
-                    emitter.log(&format!("自动选路: GitHub ({}ms) 优先于 GitCode ({}ms)", h, g));
-                    vec![gh_base, gc_base, site_base]
-                }
-                (Some(g), None) => {
-                    emitter.log(&format!("自动选路: GitCode ({}ms) [GitHub 不可达]", g));
-                    vec![gc_base, gh_base, site_base]
-                }
-                (None, Some(h)) => {
-                    emitter.log(&format!("自动选路: GitHub ({}ms) [GitCode 不可达]", h));
-                    vec![gh_base, gc_base, site_base]
-                }
-                (None, None) => {
-                    emitter.log("直连测速超时，使用 apt.ohos.wiki -> GitCode -> GitHub 回退顺序");
-                    vec![site_base, gc_base, gh_base]
-                }
-            }
-        })
+        .get_or_init(|| select_release_bases_for_version(&ver, emitter))
         .clone()
 }
 
@@ -671,6 +699,7 @@ pub fn install_gui_stack(
             }
         };
         sign_and_install_hap(&resolved_hap, force_hap_sign, emitter)?;
+        crate::update::record_installed_hap_hash(root, &resolved_hap);
     }
 
     // Start GPU + GUI services
@@ -1023,6 +1052,7 @@ pub fn install_full(cfg: &InstallConfig, emitter: &EventEmitter) -> Result<(), S
         if !cfg.skip_hap {
             let hap = hap_file.ok_or_else(|| "缺少未签名 HAP 文件".to_string())?;
             sign_and_install_hap(&hap, cfg.force_hap_sign, emitter)?;
+            crate::update::record_installed_hap_hash(&root, &hap);
         } else {
             emitter.log("已跳过 HAP 签装 (--skip-hap)");
         }
@@ -1050,6 +1080,7 @@ pub fn install_full(cfg: &InstallConfig, emitter: &EventEmitter) -> Result<(), S
         "校验通过: {}",
         String::from_utf8_lossy(&ver_out.stdout).trim()
     ));
+    crate::update::record_installed_runtime_meta(&root, &cfg.bin_dir, &runtime_tar);
     emitter.progress(100, "安装完成");
     emitter.step(final_step, total_steps, "verify", "校验安装完整性", "done");
     emitter.done(true, &format!("apt-ohos 已成功安装到 {}", root.display()));

@@ -100,7 +100,22 @@ if [[ -f "$PROJECT_DIR/install.sh" ]]; then
     fi
 fi
 
-echo "==> [5/5] Generating SHA256SUMS..."
+echo "==> [5/5] Generating SHA256SUMS & version.json..."
+REL_VERSION="${APT_OHOS_RELEASE_VERSION:-}"
+if [[ -z "$REL_VERSION" && -f "$PROJECT_DIR/VERSION" ]]; then
+    REL_VERSION="$(tr -d ' \t\r\n' < "$PROJECT_DIR/VERSION")"
+fi
+REL_VERSION="${REL_VERSION:-v1.0.0}"
+
+HAP_VER_NAME="1.0.0"
+HAP_VER_CODE="1000000"
+if [[ -f "$PROJECT_DIR/gui-hap/AppScope/app.json5" ]]; then
+    _vn="$(sed -n 's/.*"versionName"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PROJECT_DIR/gui-hap/AppScope/app.json5" | head -n 1)"
+    _vc="$(sed -n 's/.*"versionCode"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$PROJECT_DIR/gui-hap/AppScope/app.json5" | head -n 1)"
+    [[ -n "$_vn" ]] && HAP_VER_NAME="$_vn"
+    [[ -n "$_vc" ]] && HAP_VER_CODE="$_vc"
+fi
+
 (
     cd "$DIST_DIR"
     if command -v sha256sum >/dev/null 2>&1; then
@@ -109,9 +124,32 @@ echo "==> [5/5] Generating SHA256SUMS..."
             apt-ohos-tui-ohos-arm64.tar.gz \
             apt-ohos-runtime-arm64.tar.gz \
             apt-ohos-display-unsigned.hap > SHA256SUMS
+
+        S_ENG="$(awk '$2=="apt-ohos-engine-ohos-arm64"{print $1}' SHA256SUMS)"
+        S_TUI="$(awk '$2=="apt-ohos-tui-ohos-arm64.tar.gz"{print $1}' SHA256SUMS)"
+        S_RT="$(awk '$2=="apt-ohos-runtime-arm64.tar.gz"{print $1}' SHA256SUMS)"
+        S_HAP="$(awk '$2=="apt-ohos-display-unsigned.hap"{print $1}' SHA256SUMS)"
+        cat > version.json <<EOF
+{
+  "version": "${REL_VERSION}",
+  "hap_version": "${HAP_VER_NAME}",
+  "hap_version_code": ${HAP_VER_CODE},
+  "github_repo": "HanversionOvO/ohos-apt",
+  "gitcode_repo": "MikannQAQ/ohos-apt",
+  "assets": {
+    "apt-ohos-engine-ohos-arm64": "${S_ENG}",
+    "apt-ohos-tui-ohos-arm64.tar.gz": "${S_TUI}",
+    "apt-ohos-runtime-arm64.tar.gz": "${S_RT}",
+    "apt-ohos-display-unsigned.hap": "${S_HAP}"
+  }
+}
+EOF
+        if [[ -d "$PROJECT_DIR/website" ]]; then
+            cp -f version.json "$PROJECT_DIR/website/version.json"
+        fi
     fi
 )
 
 echo ""
-echo "==> GitHub Release assets packaged in: $DIST_DIR"
+echo "==> Release ${REL_VERSION} assets packaged in: $DIST_DIR"
 ls -lh "$DIST_DIR"

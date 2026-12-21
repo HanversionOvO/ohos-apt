@@ -20,6 +20,7 @@ import {
   EngineEvent,
   MIRROR_PRESETS,
   SystemStatus,
+  UpdateInfo,
   defaultBinDir,
   defaultRoot,
   findCoreBinary,
@@ -27,6 +28,7 @@ import {
   hostEnv,
   queryAuth,
   queryStatus,
+  queryUpdate,
   runEngineStream,
   ubuntuEnv,
 } from "./engine";
@@ -84,6 +86,11 @@ function printCliHelp(): void {
     --dist-dir <dir>           本地 Release 制品目录
     --release-base <url>       自定义 GitHub Release 下载基址
   apt-ohos gui-install         单独安装 Linux GUI + GPU 与自动签装 HAP
+  apt-ohos update [选项]       检查并无损原地更新 apt-ohos、核心运行时与已安装的 HAP
+    --check                    仅检查版本差异（不执行更新）
+    --force                    强制重新下载并刷新全部组件
+    --only-hap                 仅更新并重签安装图形容器 HAP
+    --skip-hap                 仅更新 CLI 与运行时，跳过 HAP
   apt-ohos status              输出当前环境 JSON 状态
   apt-ohos repair              重新校验/签名 Rootfs 并刷新环境变量
   apt-ohos uninstall [选项]    卸载 apt-ohos（--yes 跳过确认，--remove-hap 同时卸载 HAP）
@@ -161,6 +168,49 @@ async function handleNonInteractive(argv: string[]): Promise<boolean> {
     process.exit(await proc.exited);
   }
 
+  if (sub === "update" || sub === "self-update" || sub === "check-update") {
+    const engine = findEngineBinary();
+    const isCheck = sub === "check-update" || rest.includes("--check");
+    if (isCheck) {
+      let checkRoot = defaultRoot();
+      let checkDist: string | undefined = process.env.APT_OHOS_LOCAL_DIST || undefined;
+      for (let i = 0; i < rest.length; i++) {
+        if (rest[i] === "--root" && i + 1 < rest.length) checkRoot = rest[++i];
+        else if (rest[i] === "--dist-dir" && i + 1 < rest.length) checkDist = rest[++i];
+      }
+      const info = await queryUpdate(checkRoot, checkDist);
+      if (rest.includes("--json")) {
+        console.log(JSON.stringify(info, null, 2));
+      } else if (!info.ok) {
+        console.error(`检查更新失败: ${info.error || "未知错误"}`);
+        process.exit(1);
+      } else {
+        console.log(`当前版本: ${info.currentVersion}  |  最新版本: ${info.latestVersion}`);
+        if (info.hapInstalled) {
+          console.log(`显示容器 HAP: ${info.installedHapVersion || "已安装"} (code ${info.installedHapVersionCode}) -> 最新 ${info.latestHapVersion} (code ${info.latestHapVersionCode})`);
+        }
+        if (info.hasUpdate) {
+          const parts: string[] = [];
+          if (info.cliNeedsUpdate) parts.push("CLI/TUI");
+          if (info.runtimeNeedsUpdate) parts.push("核心运行时");
+          if (info.hapNeedsUpdate) parts.push("图形容器 HAP");
+          console.log(`发现可用更新: ${parts.join("、")} — 运行 \`apt-ohos update\` 即可无损升级`);
+        } else {
+          console.log("所有组件均为最新版本。");
+        }
+      }
+      process.exit(0);
+    }
+    const engineArgs = ["self-update", ...rest.filter((a) => a !== "--yes" && a !== "--check")];
+    const proc = Bun.spawn([engine, ...engineArgs], {
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+      env: hostEnv(),
+    });
+    process.exit(await proc.exited);
+  }
+
   if (sub === "gui-install" || sub === "repair" || sub === "hap-sign-install" || sub === "service" || sub === "set-mirror" || sub === "configure-env") {
     const engine = findEngineBinary();
     const proc = Bun.spawn([engine, ...argv], {
@@ -223,8 +273,9 @@ interface AppState {
   wizardCursor: number;
   editingRoot: boolean;
   // Huawei auth guide return intent
-  authReturnTarget: "wizard-install" | "gui-panel-install" | "dashboard";
+  authReturnTarget: "wizard-install" | "gui-panel-install" | "dashboard" | "self-update" | "hap-update";
   authNotice: string;
+  updateInfo: UpdateInfo | null;
   // Progress screen
   taskTitle: string;
   steps: StepItem[];
@@ -266,6 +317,7 @@ class FullscreenTui {
       editingRoot: false,
       authReturnTarget: "wizard-install",
       authNotice: "",
+      updateInfo: null,
       taskTitle: "",
       steps: [],
       percent: 0,
@@ -304,6 +356,17 @@ class FullscreenTui {
       this.state.screen = "wizard";
     } else {
       this.state.screen = "dashboard";
+      // Non-blocking background update check
+      void queryUpdate(this.state.status.root, this.state.distDir).then((info) => {
+        this.state.updateInfo = info;
+        if (info.ok && info.hasUpdate && this.state.screen === "dashboard" && !this.state.toast) {
+          this.state.toast = {
+            text: `发现新版本 ${info.latestVersion} — 按 [U] 或选择「检查并更新」一键无损升级`,
+            tone: "info",
+          };
+          this.render();
+        }
+      });
     }
     this.render();
   }
@@ -552,7 +615,7 @@ class FullscreenTui {
     if (seq === "\x1b" || seq === "q" || seq === "Q") {
       this.state.screen = this.state.authReturnTarget === "wizard-install"
         ? "wizard"
-        : this.state.authReturnTarget === "gui-panel-install"
+        : this.state.authReturnTarget === "gui-panel-install" || this.state.authReturnTarget === "hap-update"
           ? "gui-panel"
           : "dashboard";
       this.render();
@@ -575,6 +638,14 @@ class FullscreenTui {
             void this.executeGuiInstall(false);
             return;
           }
+          if (this.state.authReturnTarget === "self-update") {
+            void this.executeSelfUpdate(false, false);
+            return;
+          }
+          if (this.state.authReturnTarget === "hap-update") {
+            void this.executeSelfUpdate(false, true);
+            return;
+          }
         } else {
           this.state.authNotice = "仍未检测到已登录的华为账号，请按 Enter 执行登录。";
         }
@@ -587,6 +658,8 @@ class FullscreenTui {
         void this.executeInstall(true);
       } else if (this.state.authReturnTarget === "gui-panel-install") {
         void this.executeGuiInstall(true);
+      } else if (this.state.authReturnTarget === "self-update") {
+        void this.executeSelfUpdate(true, false);
       }
       return;
     }
@@ -595,6 +668,10 @@ class FullscreenTui {
         void this.executeInstall(false);
       } else if (this.state.authReturnTarget === "gui-panel-install") {
         void this.executeGuiInstall(false);
+      } else if (this.state.authReturnTarget === "self-update") {
+        void this.executeSelfUpdate(false, false);
+      } else if (this.state.authReturnTarget === "hap-update") {
+        void this.executeSelfUpdate(false, true);
       } else {
         this.state.screen = "dashboard";
         this.render();
@@ -618,6 +695,14 @@ class FullscreenTui {
       }
       if (this.state.authReturnTarget === "gui-panel-install") {
         void this.executeGuiInstall(false);
+        return;
+      }
+      if (this.state.authReturnTarget === "self-update") {
+        void this.executeSelfUpdate(false, false);
+        return;
+      }
+      if (this.state.authReturnTarget === "hap-update") {
+        void this.executeSelfUpdate(false, true);
         return;
       }
       this.state.toast = { text: `华为账号登录成功: ${this.state.auth.user}`, tone: "ok" };
@@ -667,15 +752,16 @@ class FullscreenTui {
   }
 
   private readonly dashItems = [
-    { key: "1", icon: "❯_", title: "进入 Ubuntu 24.04 交互终端 (apt-ohos-shell)", desc: "启动完整 Linux Bash 环境，支持所有 apt 软件包" },
-    { key: "2", icon: "↻ ", title: "更新软件源并升级已安装包 (apt update && upgrade)", desc: "同步 Ubuntu 24.04 ARM64 仓库索引并更新软件" },
-    { key: "3", icon: "▣ ", title: "Linux GUI 桌面、Maleoon 916 GPU 与 HAP 管理", desc: "安装/启停 GPU 桥接、无缝 X11 桌面、自动签装 HAP" },
-    { key: "4", icon: "⇄ ", title: "切换 Ubuntu APT 镜像源", desc: "在清华 TUNA / 中科大 / 阿里云 / 华为云 / 官方源间切换" },
-    { key: "5", icon: "⚙ ", title: "刷新 Shell 环境变量 (~/.zshrc)", desc: "自动写入 PATH、env.sh、TLS 证书与 HiDPI 环境变量" },
+    { key: "1", icon: "❯_", title: "进入交互终端 (apt-ohos-shell)", desc: "启动完整 Linux Bash 环境，支持所有 apt 软件包" },
+    { key: "2", icon: "↻ ", title: "更新软件源并升级已安装包 (apt update && upgrade)", desc: "同步仓库索引并更新已安装的 APT 软件" },
+    { key: "u", icon: "⬆ ", title: "检查并更新 apt-ohos 与图形容器 HAP (无损热更新)", desc: "自动优选 GitCode/GitHub 线路升级 CLI、运行时与 HAP，保留所有软件" },
+    { key: "3", icon: "▣ ", title: "GUI 显示与图形容器 HAP 管理", desc: "安装/启停后台服务、原地更新或重签显示容器 HAP" },
+    { key: "4", icon: "⇄ ", title: "切换 APT 镜像源", desc: "在清华 TUNA / 中科大 / 阿里云 / 华为云 / 官方源间切换" },
+    { key: "5", icon: "⚙ ", title: "刷新 Shell 环境变量 (~/.zshrc)", desc: "自动写入 PATH、env.sh 与证书环境变量" },
     { key: "6", icon: "✦ ", title: "系统完整性检查与一键修复", desc: "重新执行 ELF 重定位自签名、ldconfig 与编译器包装校验" },
     { key: "7", icon: "★ ", title: "华为开发者账号登录与设备状态", desc: "管理 HAP 自动签名所需的华为账号授权与 HDC 设备连接" },
-    { key: "8", icon: "⟳ ", title: "重新安装 / 覆盖部署 apt-ohos", desc: "打开安装向导重新部署全新 Ubuntu 24.04 Rootfs" },
-    { key: "9", icon: "✕ ", title: "卸载 apt-ohos", desc: "停止后台服务、清理环境变量、删除 Rootfs（可选卸载 HAP）" },
+    { key: "8", icon: "⟳ ", title: "重新安装 / 覆盖部署 apt-ohos", desc: "打开安装向导重新部署全新环境" },
+    { key: "9", icon: "✕ ", title: "卸载 apt-ohos", desc: "停止后台服务、清理环境变量、删除环境目录（可选卸载 HAP）" },
     { key: "q", icon: "⏻ ", title: "退出控制台", desc: "返回 HarmonyOS 终端" },
   ];
 
@@ -683,6 +769,11 @@ class FullscreenTui {
     const n = this.dashItems.length;
     if (seq === "q" || seq === "Q") {
       this.quit(0);
+      return;
+    }
+    if (seq === "u" || seq === "U") {
+      this.state.dashCursor = 2;
+      void this.triggerDashboardAction(2);
       return;
     }
     if (seq === "r" || seq === "R") {
@@ -706,8 +797,11 @@ class FullscreenTui {
       return;
     }
     if (seq >= "1" && seq <= "9") {
-      this.state.dashCursor = Number(seq) - 1;
-      void this.triggerDashboardAction(this.state.dashCursor);
+      const idx = this.dashItems.findIndex((it) => it.key === seq);
+      if (idx >= 0) {
+        this.state.dashCursor = idx;
+        void this.triggerDashboardAction(idx);
+      }
       return;
     }
     if (seq === "\r" || seq === "\n") {
@@ -732,17 +826,45 @@ class FullscreenTui {
         await this.refreshStatus();
         this.render();
         break;
-      case 2:
+      case 2: {
+        this.state.toast = { text: "正在检查远程最新版本...", tone: "info" };
+        this.render();
+        const info = await queryUpdate(root, this.state.distDir);
+        this.state.updateInfo = info;
+        if (!info.ok) {
+          this.state.toast = { text: `检查更新失败: ${info.error || "网络错误"}`, tone: "err" };
+          this.render();
+          return;
+        }
+        if (!info.hasUpdate) {
+          this.state.toast = { text: `当前已是最新版本 (${info.latestVersion})`, tone: "ok" };
+          this.render();
+          return;
+        }
+        if (info.hapNeedsUpdate) {
+          this.state.auth = await queryAuth();
+          if (!this.state.auth.loggedIn) {
+            this.state.authReturnTarget = "self-update";
+            this.state.authNotice = `检测到图形容器 HAP 有新版本 (${info.latestHapVersion})，请先登录华为开发者账号以自动重签升级（或按 S 跳过 HAP 仅更新 CLI/运行时）。`;
+            this.state.screen = "huawei-auth";
+            this.render();
+            return;
+          }
+        }
+        await this.executeSelfUpdate(false, false);
+        break;
+      }
+      case 3:
         await this.refreshStatus();
         this.state.guiCursor = 0;
         this.state.screen = "gui-panel";
         this.render();
         break;
-      case 3:
+      case 4:
         this.state.screen = "mirror-picker";
         this.render();
         break;
-      case 4:
+      case 5:
         await this.runStreamedTask("刷新 Shell 环境变量", [
           "configure-env",
           "--root",
@@ -751,7 +873,7 @@ class FullscreenTui {
           defaultBinDir(),
         ]);
         break;
-      case 5:
+      case 6:
         await this.runStreamedTask("系统自检与一键修复", [
           "repair",
           "--root",
@@ -760,7 +882,7 @@ class FullscreenTui {
           defaultBinDir(),
         ]);
         break;
-      case 6:
+      case 7:
         this.state.auth = await queryAuth();
         this.state.authReturnTarget = "dashboard";
         this.state.authNotice = this.state.auth.loggedIn
@@ -769,18 +891,18 @@ class FullscreenTui {
         this.state.screen = "huawei-auth";
         this.render();
         break;
-      case 7:
+      case 8:
         this.state.wizardCursor = 0;
         this.state.screen = "wizard";
         this.render();
         break;
-      case 8:
+      case 9:
         this.state.uninstallRemoveHap = Boolean(this.state.status?.hapInstalled);
         this.state.uninstallCursor = 2; // default focus on Cancel for safety
         this.state.screen = "confirm-uninstall";
         this.render();
         break;
-      case 9:
+      case 10:
         this.quit(0);
         break;
     }
@@ -799,7 +921,8 @@ class FullscreenTui {
   }
 
   private readonly guiPanelItems = [
-    "一键安装 / 补齐 Linux GUI + GPU 组件并自动签装 HAP",
+    "一键安装 / 补齐图形组件并自动签装 HAP",
+    "检查并原地更新显示容器 HAP (com.aptohos.display)",
     "仅重新申请签名证书并签装显示容器 HAP (com.aptohos.display)",
     "启动 GPU + GUI 后台服务 (apt-ohos-gpu & apt-ohos-gui)",
     "重启 GPU + GUI 后台服务",
@@ -848,6 +971,18 @@ class FullscreenTui {
       case 1: {
         this.state.auth = await queryAuth();
         if (!this.state.auth.loggedIn) {
+          this.state.authReturnTarget = "hap-update";
+          this.state.authNotice = "更新并重签显示容器 HAP 前需要先登录华为开发者账号。";
+          this.state.screen = "huawei-auth";
+          this.render();
+          return;
+        }
+        await this.executeSelfUpdate(false, true);
+        break;
+      }
+      case 2: {
+        this.state.auth = await queryAuth();
+        if (!this.state.auth.loggedIn) {
           this.state.authReturnTarget = "gui-panel-install";
           this.state.authNotice = "签装 HAP 前需要先登录华为开发者账号。";
           this.state.screen = "huawei-auth";
@@ -860,19 +995,19 @@ class FullscreenTui {
         await this.runStreamedTask("重新签名并安装 GUI 显示容器 HAP", args);
         break;
       }
-      case 2:
+      case 3:
         await this.runStreamedTask("启动 GPU 与无缝 GUI 服务", ["service", "start", "all", "--root", root]);
         break;
-      case 3:
+      case 4:
         await this.runStreamedTask("重启 GPU 与无缝 GUI 服务", ["service", "restart", "all", "--root", root]);
         break;
-      case 4:
+      case 5:
         await this.runStreamedTask("停止 GPU 与无缝 GUI 服务", ["service", "stop", "all", "--root", root]);
         break;
-      case 5:
+      case 6:
         await this.runStreamedTask("卸载 GUI 显示容器 HAP", ["hap-uninstall"]);
         break;
-      case 6:
+      case 7:
         this.state.screen = "dashboard";
         this.render();
         break;
@@ -977,6 +1112,20 @@ class FullscreenTui {
     if (this.state.distDir) args.push("--dist-dir", this.state.distDir);
     if (this.state.releaseBase) args.push("--release-base", this.state.releaseBase);
     await this.runStreamedTask("安装 Linux GUI + Maleoon 916 GPU 与自动签装 HAP", args);
+  }
+
+  private async executeSelfUpdate(skipHap: boolean, onlyHap: boolean): Promise<void> {
+    const root = this.state.status?.root || this.state.installRoot;
+    const args = ["self-update", "--root", root, "--bin-dir", defaultBinDir()];
+    if (skipHap) args.push("--skip-hap");
+    if (onlyHap) args.push("--only-hap");
+    if (this.state.distDir) args.push("--dist-dir", this.state.distDir);
+    if (this.state.releaseBase) args.push("--release-base", this.state.releaseBase);
+    await this.runStreamedTask(
+      onlyHap ? "自动签名并原地更新显示容器 HAP" : "无损热更新 apt-ohos 与图形容器 HAP",
+      args
+    );
+    this.state.updateInfo = await queryUpdate(root, this.state.distDir);
   }
 
   private async runStreamedTask(title: string, engineArgs: string[]): Promise<void> {

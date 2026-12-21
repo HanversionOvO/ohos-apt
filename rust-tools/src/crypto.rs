@@ -101,6 +101,16 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let data = fs::read(path).map_err(|e| format!("读取 {} 失败: {}", path.display(), e))?;
+    let digest = sha256(&data);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        hex.push_str(&format!("{:02x}", b));
+    }
+    Ok(hex)
+}
+
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut k_block = [0u8; 64];
     if key.len() > 64 {

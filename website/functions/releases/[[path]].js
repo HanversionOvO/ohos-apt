@@ -101,7 +101,18 @@ export async function onRequest(context) {
 
   const githubRepo = (env.GITHUB_REPO || DEFAULT_GITHUB_REPO).trim();
   const gitcodeRepo = (env.GITCODE_REPO || DEFAULT_GITCODE_REPO).trim();
-  const latestTag = (env.LATEST_TAG || DEFAULT_LATEST_TAG).trim();
+  let latestTag = (env.LATEST_TAG || DEFAULT_LATEST_TAG).trim();
+  if (tag === "latest" && env.ASSETS) {
+    try {
+      const vResp = await env.ASSETS.fetch(new Request(new URL("/version.json", request.url)));
+      if (vResp.ok) {
+        const vData = await vResp.json();
+        if (vData && typeof vData.version === "string" && SAFE_SEGMENT.test(vData.version)) {
+          latestTag = vData.version;
+        }
+      }
+    } catch (_) {}
+  }
   const resolvedTag = tag === "latest" ? latestTag : tag;
 
   const gitcodeUrl = `https://gitcode.com/${gitcodeRepo}/releases/download/${encodeURIComponent(resolvedTag)}/${encodeURIComponent(asset)}`;

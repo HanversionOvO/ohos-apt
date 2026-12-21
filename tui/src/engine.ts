@@ -35,6 +35,23 @@ export interface AuthStatus {
   hasHapSignTool: boolean;
 }
 
+export interface UpdateInfo {
+  ok: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  rootInstalled: boolean;
+  cliNeedsUpdate: boolean;
+  runtimeNeedsUpdate: boolean;
+  hapInstalled: boolean;
+  installedHapVersion: string | null;
+  installedHapVersionCode: number;
+  latestHapVersion: string | null;
+  latestHapVersionCode: number;
+  hapNeedsUpdate: boolean;
+  error: string | null;
+}
+
 export type EngineEvent =
   | { type: "step"; index: number; total: number; id: string; label: string; state: "running" | "done" | "error" | "skip" }
   | { type: "progress"; percent: number; detail: string }
@@ -201,6 +218,39 @@ export async function queryAuth(): Promise<AuthStatus> {
       hdcTarget: null,
       hapInstalled: false,
       hasHapSignTool: false,
+    };
+  }
+}
+
+export async function queryUpdate(root = defaultRoot(), distDir?: string): Promise<UpdateInfo> {
+  const engine = findEngineBinary();
+  const args = [engine, "check-update", "--root", root, "--bin-dir", defaultBinDir()];
+  if (distDir) args.push("--dist-dir", distDir);
+  const proc = Bun.spawn(args, {
+    stdout: "pipe",
+    stderr: "pipe",
+    env: hostEnv(),
+  });
+  const text = await new Response(proc.stdout).text();
+  await proc.exited;
+  try {
+    return JSON.parse(text.trim()) as UpdateInfo;
+  } catch {
+    return {
+      ok: false,
+      currentVersion: "v1.0.0",
+      latestVersion: null,
+      hasUpdate: false,
+      rootInstalled: false,
+      cliNeedsUpdate: false,
+      runtimeNeedsUpdate: false,
+      hapInstalled: false,
+      installedHapVersion: null,
+      installedHapVersionCode: 0,
+      latestHapVersion: null,
+      latestHapVersionCode: 0,
+      hapNeedsUpdate: false,
+      error: "无法解析更新检查输出",
     };
   }
 }

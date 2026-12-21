@@ -3,6 +3,7 @@ mod deploy;
 mod hap;
 mod json;
 mod patcher;
+mod update;
 
 use deploy::{
     configure_shell_env, control_service, install_full, install_gui_stack, print_status_json,
@@ -11,6 +12,7 @@ use deploy::{
 };
 use hap::{home_dir, print_auth_json, print_decrypt_test, sign_and_install_hap, uninstall_hap};
 use json::EventEmitter;
+use update::{print_check_update_json, self_update, UpdateConfig};
 use std::env;
 use std::path::PathBuf;
 use std::process;
@@ -57,6 +59,9 @@ fn usage() {
            service <start|stop|restart> <gpu|gui|all> [--root <dir>] [--json]\n\
            repair [--root <dir>] [--bin-dir <dir>] [--json]\n\
            uninstall [--root <dir>] [--remove-hap] [--json]\n\
+           check-update [--root <dir>] [--bin-dir <dir>] [--dist-dir <dir>]\n\
+           self-update [--root <dir>] [--bin-dir <dir>] [--cache-dir <dir>] [--dist-dir <dir>]\n\
+                       [--release-base <url>] [--force] [--skip-hap] [--only-hap] [--force-hap-sign] [--json]\n\
            patch-dpkg <dpkg-src-dir>\n\
            verify-glibc <glibc-out-dir>\n\
            test-decrypt <build-profile.json5>"
@@ -257,6 +262,53 @@ fn main() {
                 }
             }
             uninstall_all(&root, remove_hap, &emitter)
+        }
+        "check-update" => {
+            let mut root = default_root();
+            let mut bin_dir = default_bin_dir();
+            let mut dist_dir = env::var("APT_OHOS_LOCAL_DIST").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--root" if i + 1 < rest.len() => { root = PathBuf::from(&rest[i + 1]); i += 2; }
+                    "--bin-dir" if i + 1 < rest.len() => { bin_dir = PathBuf::from(&rest[i + 1]); i += 2; }
+                    "--dist-dir" if i + 1 < rest.len() => { dist_dir = Some(PathBuf::from(&rest[i + 1])); i += 2; }
+                    "--json" => { i += 1; }
+                    _ => { i += 1; }
+                }
+            }
+            print_check_update_json(&root, &bin_dir, &dist_dir);
+            Ok(())
+        }
+        "self-update" => {
+            let mut cfg = UpdateConfig {
+                root: default_root(),
+                bin_dir: default_bin_dir(),
+                cache_dir: default_cache_dir(),
+                dist_dir: env::var("APT_OHOS_LOCAL_DIST").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+                release_base: env::var("APT_OHOS_RELEASE_BASE").ok().filter(|s| !s.is_empty()),
+                force: false,
+                skip_hap: false,
+                only_hap: false,
+                force_hap_sign: false,
+            };
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--root" if i + 1 < rest.len() => { cfg.root = PathBuf::from(&rest[i + 1]); i += 2; }
+                    "--bin-dir" if i + 1 < rest.len() => { cfg.bin_dir = PathBuf::from(&rest[i + 1]); i += 2; }
+                    "--cache-dir" if i + 1 < rest.len() => { cfg.cache_dir = PathBuf::from(&rest[i + 1]); i += 2; }
+                    "--dist-dir" if i + 1 < rest.len() => { cfg.dist_dir = Some(PathBuf::from(&rest[i + 1])); i += 2; }
+                    "--release-base" if i + 1 < rest.len() => { cfg.release_base = Some(rest[i + 1].clone()); i += 2; }
+                    "--force" => { cfg.force = true; i += 1; }
+                    "--skip-hap" => { cfg.skip_hap = true; i += 1; }
+                    "--only-hap" => { cfg.only_hap = true; i += 1; }
+                    "--force-hap-sign" => { cfg.force_hap_sign = true; i += 1; }
+                    "--json" => { i += 1; }
+                    other => { return fail_and_exit(&emitter, &format!("未知参数: {}", other)); }
+                }
+            }
+            self_update(&cfg, &emitter)
         }
         "patch-dpkg" => {
             if rest.is_empty() {

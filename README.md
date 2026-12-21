@@ -46,8 +46,10 @@ apt remove <包名> && apt autoremove
 # 安装本地 ARM64 .deb 离线包（自动处理依赖与自签名）
 apt install -y ./package-arm64.deb
 
-# 打开交互式管理界面 / 进入独立 Bash 会话
+# 打开交互式管理界面 / 检查更新 / 进入独立 Bash 会话
 apt-ohos
+apt-ohos update          # 无损原地升级 CLI/TUI、核心运行时与已安装的图形容器 HAP（保留所有已装软件）
+apt-ohos update --check  # 仅检查当前与远程版本差异
 apt-ohos-shell
 
 # 直接运行外部 ARM64 ELF 或 AppImage（自动赋权、重定位与自签名）

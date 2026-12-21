@@ -61,9 +61,27 @@ GITCODE_REPO="${APT_OHOS_GITCODE_REPO:-MikannQAQ/ohos-apt}"
 SITE_BASE="${APT_OHOS_SITE_BASE:-https://apt.ohos.wiki}"
 SITE_BASE="${SITE_BASE%/}"
 DEFAULT_VERSION="v1.0.0"
-VERSION="${APT_OHOS_VERSION:-$DEFAULT_VERSION}"
+
+# Dynamically resolve latest release tag from version.json (pure POSIX sh)
+resolve_latest_version() {
+    for _v_url in \
+        "${SITE_BASE}/version.json" \
+        "https://raw.githubusercontent.com/${GITHUB_REPO}/main/website/version.json"; do
+        _v_json="$(curl -fsSL --connect-timeout 2 --max-time 4 "$_v_url" 2>/dev/null || true)"
+        if [ -n "$_v_json" ]; then
+            _v_tag="$(printf '%s\n' "$_v_json" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+            if [ -n "$_v_tag" ]; then
+                printf '%s\n' "$_v_tag"
+                return 0
+            fi
+        fi
+    done
+    printf '%s\n' "$DEFAULT_VERSION"
+}
+
+VERSION="${APT_OHOS_VERSION:-latest}"
 if [ "$VERSION" = "latest" ]; then
-    VERSION="$DEFAULT_VERSION"
+    VERSION="$(resolve_latest_version)"
 fi
 SOURCE_PREF="${APT_OHOS_SOURCE:-auto}"
 
