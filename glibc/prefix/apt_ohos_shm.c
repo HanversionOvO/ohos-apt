@@ -28,6 +28,8 @@ struct ao_shm_meta
   size_t mapped_size;
   mode_t mode;
   int removed;
+  uid_t uid;
+  gid_t gid;
 };
 
 struct ao_shm_att
@@ -348,6 +350,13 @@ __apt_ohos_shmget (key_t key, size_t size, int shmflg)
   meta.mapped_size = mapped_sz;
   meta.mode = mode;
   meta.removed = 0;
+#if defined (IS_IN) && IS_IN (libc)
+  meta.uid = __apt_ohos_ids.euid;
+  meta.gid = __apt_ohos_ids.egid;
+#else
+  meta.uid = 1000U;
+  meta.gid = 1000U;
+#endif
   shm_write_meta (dir, shmid, &meta);
 
   if (key != IPC_PRIVATE)
@@ -602,11 +611,18 @@ __apt_ohos_shmctl (int shmid, int cmd, struct shmid_ds *buf)
       for (size_t i = 0; i < sizeof (*buf); i++)
 	((char *) buf)[i] = 0;
 
+#if defined (IS_IN) && IS_IN (libc)
+      uid_t cur_uid = __apt_ohos_ids.euid;
+      gid_t cur_gid = __apt_ohos_ids.egid;
+#else
+      uid_t cur_uid = 1000U;
+      gid_t cur_gid = 1000U;
+#endif
       buf->shm_perm.__key = have_meta ? meta.key : IPC_PRIVATE;
-      buf->shm_perm.uid = 0;
-      buf->shm_perm.gid = 0;
-      buf->shm_perm.cuid = 0;
-      buf->shm_perm.cgid = 0;
+      buf->shm_perm.uid = have_meta ? meta.uid : cur_uid;
+      buf->shm_perm.gid = have_meta ? meta.gid : cur_gid;
+      buf->shm_perm.cuid = buf->shm_perm.uid;
+      buf->shm_perm.cgid = buf->shm_perm.gid;
       buf->shm_perm.mode = (have_meta ? meta.mode : 0600)
 			   | ((have_meta && meta.removed) ? 01000 /* SHM_DEST */ : 0);
       buf->shm_segsz = have_meta ? meta.orig_size : local_sz;

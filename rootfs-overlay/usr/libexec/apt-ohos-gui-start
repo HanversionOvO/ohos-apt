@@ -9,10 +9,57 @@ mkdir -p /tmp/.X11-unix "$XDG_RUNTIME_DIR"
 chmod 1777 /tmp/.X11-unix 2>/dev/null || chmod 0777 /tmp/.X11-unix
 chmod 0700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
 
+# Sweep any orphaned previous GUI stack processes that might still hold
+# @/tmp/.X11-unix/X1, port 5901, port 5902, or /run/apt-ohos-xdg/bus.
+# Matches exact argv[0] basename so bash -c / grep processes are never matched.
+match_stale_gui_pid() {
+    local p="$1"
+    local a0="" a1="" rest=""
+    [[ -r "/proc/$p/cmdline" ]] || return 1
+    IFS= read -r -d '' a0 < "/proc/$p/cmdline" || true
+    [[ -n "$a0" ]] || return 1
+    local b0="${a0##*/}"
+    case "$b0" in
+        apt-ohos-wm-bridge|openbox) return 0 ;;
+        Xtigervnc)
+            rest="$(tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null || true)"
+            printf '%s\n' "$rest" | grep -qx ':1' && return 0 ;;
+        dbus-daemon)
+            rest="$(tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null || true)"
+            printf '%s\n' "$rest" | grep -qx -- '--address=unix:path=/run/apt-ohos-xdg/bus' && return 0 ;;
+    esac
+    return 1
+}
+
+sweep_stale_gui_procs() {
+    local my_pid="$$" ppid="${PPID:-0}"
+    local p killed=0
+    for p in /proc/[0-9]*; do
+        p="${p#/proc/}"
+        [[ "$p" == "$my_pid" || "$p" == "$ppid" ]] && continue
+        if match_stale_gui_pid "$p"; then
+            kill -TERM "$p" 2>/dev/null || true
+            killed=1
+        fi
+    done
+    if [[ $killed -eq 1 ]]; then
+        sleep 0.4
+        for p in /proc/[0-9]*; do
+            p="${p#/proc/}"
+            [[ "$p" == "$my_pid" || "$p" == "$ppid" ]] && continue
+            if match_stale_gui_pid "$p"; then
+                kill -KILL "$p" 2>/dev/null || true
+            fi
+        done
+        sleep 0.1
+    fi
+}
+sweep_stale_gui_procs
+
 # Auto-start Maleoon 916 hardware GPU bridge (virgl_test_server) if installed
 if [[ -x "${APT_OHOS_ROOT:-/opt/apt-ohos}/rt/bin/virgl_test_server" ]] && command -v systemctl >/dev/null 2>&1; then
     if ! systemctl is-active -q apt-ohos-gpu 2>/dev/null; then
-        systemctl start apt-ohos-gpu >/dev/null 2>&1 || true
+        APT_OHOS_UID=0 APT_OHOS_GID=0 systemctl start apt-ohos-gpu >/dev/null 2>&1 || true
     fi
     if [[ -S /tmp/.virgl_test ]]; then
         export GALLIUM_DRIVER="virpipe"
@@ -42,10 +89,14 @@ WM_PID=""
 BRIDGE_PID=""
 DBUS_SESSION_BUS_PID=""
 cleanup() {
-    [[ -n "$BRIDGE_PID" ]] && kill -TERM "$BRIDGE_PID" 2>/dev/null || true
-    [[ -n "$WM_PID" ]] && kill -TERM "$WM_PID" 2>/dev/null || true
-    [[ -n "$DBUS_SESSION_BUS_PID" ]] && kill -TERM "$DBUS_SESSION_BUS_PID" 2>/dev/null || true
-    kill -TERM "$XVNC_PID" 2>/dev/null || true
+    trap - EXIT INT TERM
+    for cp in "$BRIDGE_PID" "$WM_PID" "$DBUS_SESSION_BUS_PID" "$XVNC_PID"; do
+        [[ -n "$cp" ]] && kill -TERM "$cp" 2>/dev/null || true
+    done
+    sleep 0.3
+    for cp in "$BRIDGE_PID" "$WM_PID" "$DBUS_SESSION_BUS_PID" "$XVNC_PID"; do
+        [[ -n "$cp" ]] && kill -KILL "$cp" 2>/dev/null || true
+    done
     wait "$XVNC_PID" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM

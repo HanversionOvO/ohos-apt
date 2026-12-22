@@ -1,6 +1,7 @@
 //! Native Rust deployment, environment configuration, mirror switching,
 //! GUI package installation, service control, repair, and uninstallation.
 
+use crate::crypto::sha256_file_hex;
 use crate::hap::{
     check_auth_status, detect_hdc_key_desync, detect_system_hdc_port, ensure_hdc_target,
     find_host_tool, home_dir, host_path_env, is_hap_installed_on_target,
@@ -12,6 +13,7 @@ use crate::shell::{
     get_default_shell, in_linux_env, init_linux_home, is_activated, is_host_rc_configured,
     list_installed_shells, LINUX_HOME, LINUX_USER,
 };
+use crate::update::fetch_remote_manifest;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -19,7 +21,11 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
 
 pub const DEFAULT_ROOT: &str = "/opt/apt-ohos";
 pub const DEFAULT_MIRROR: &str = "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports";
@@ -314,6 +320,7 @@ fn default_release_urls(filename: &str, emitter: &EventEmitter) -> Vec<String> {
 
 fn resolve_artifact(
     filename: &str,
+    expected_sha256: Option<&str>,
     dist_dir: &Option<PathBuf>,
     release_base: &Option<String>,
     cache_dir: &Path,
@@ -334,10 +341,33 @@ fn resolve_artifact(
             return Ok(p);
         }
     }
+    let exp = expected_sha256.filter(|s| !s.is_empty());
     let cached = cache_dir.join(filename);
     if cached.is_file() && fs::metadata(&cached).map(|m| m.len() > 1024).unwrap_or(false) {
-        emitter.log(&format!("复用本地缓存: {}", cached.display()));
-        return Ok(cached);
+        if let Some(expected) = exp {
+            if let Ok(actual) = sha256_file_hex(&cached) {
+                if actual == expected {
+                    emitter.log(&format!(
+                        "复用已校验缓存: {} ({})",
+                        cached.display(),
+                        &actual[..12.min(actual.len())]
+                    ));
+                    return Ok(cached);
+                }
+                emitter.log(&format!(
+                    "本地缓存已过期 ({} != {})，清理并重新下载最新 {}...",
+                    &actual[..12.min(actual.len())],
+                    &expected[..12.min(expected.len())],
+                    filename
+                ));
+                let _ = fs::remove_file(&cached);
+            } else {
+                let _ = fs::remove_file(&cached);
+            }
+        } else {
+            emitter.log(&format!("复用本地缓存: {}", cached.display()));
+            return Ok(cached);
+        }
     }
 
     let mut urls: Vec<String> = Vec::new();
@@ -395,7 +425,37 @@ fn resolve_artifact(
     let mut last_err = format!("未找到 {}，且未配置下载地址", filename);
     for url in urls {
         match download_file(&url, &cached, emitter) {
-            Ok(()) => return Ok(cached),
+            Ok(()) => {
+                if let Some(expected) = exp {
+                    match sha256_file_hex(&cached) {
+                        Ok(actual) if actual == expected => {
+                            emitter.log(&format!(
+                                "SHA-256 校验通过: {} ({})",
+                                filename,
+                                &actual[..12.min(actual.len())]
+                            ));
+                            return Ok(cached);
+                        }
+                        Ok(actual) => {
+                            let _ = fs::remove_file(&cached);
+                            last_err = format!(
+                                "{} SHA-256 不匹配 (期望 {}, 实际 {})",
+                                filename,
+                                &expected[..12.min(expected.len())],
+                                &actual[..12.min(actual.len())]
+                            );
+                            emitter.log(&format!("! {}，切换备选线路重试...", last_err));
+                            continue;
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&cached);
+                            last_err = e;
+                            continue;
+                        }
+                    }
+                }
+                return Ok(cached);
+            }
             Err(e) => {
                 emitter.log(&format!("下载失败 ({}): {}", url, e));
                 last_err = e;
@@ -447,15 +507,160 @@ fn run_systemctl(root: &Path, action: &str, unit: &str, emitter: &EventEmitter) 
     run_streamed(&mut cmd, emitter, "systemctl")
 }
 
+fn ancestor_pids() -> Vec<i32> {
+    let mut set = Vec::new();
+    let mut cur = std::process::id() as i32;
+    for _ in 0..32 {
+        if cur <= 1 || set.contains(&cur) {
+            break;
+        }
+        set.push(cur);
+        let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", cur)) else {
+            break;
+        };
+        // Format: pid (comm) state ppid ...
+        let Some(rparen) = stat.rfind(')') else { break };
+        let rest = stat[rparen + 1..].trim_start();
+        let mut parts = rest.split_whitespace();
+        let _state = parts.next();
+        let Some(ppid_str) = parts.next() else { break };
+        let Ok(ppid) = ppid_str.parse::<i32>() else { break };
+        cur = ppid;
+    }
+    set
+}
+
+fn cmd_basename(arg: &str) -> &str {
+    arg.rsplit('/').next().unwrap_or(arg)
+}
+
+/// Scan /proc/<pid>/cmdline (exact NUL-delimited argv matching, never matching
+/// self/ancestors or `bash -c` scripts) and terminate any orphaned apt-ohos
+/// GPU/GUI daemon processes even when PID files were deleted or stale.
+pub fn cleanup_orphan_daemons(root: &Path, target: &str, emitter: &EventEmitter) {
+    let skip_pids = ancestor_pids();
+    let virgl_sock = format!("{}/tmp/.virgl_test", root.display());
+    let match_gpu = target == "gpu" || target == "all";
+    let match_gui = target == "gui" || target == "all";
+
+    let find_targets = || -> Vec<(i32, String)> {
+        let mut found = Vec::new();
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return found;
+        };
+        for ent in entries.flatten() {
+            let name = ent.file_name();
+            let Some(pid_str) = name.to_str() else { continue };
+            let Ok(pid) = pid_str.parse::<i32>() else { continue };
+            if pid <= 1 || skip_pids.contains(&pid) {
+                continue;
+            }
+            let Ok(raw) = fs::read(ent.path().join("cmdline")) else { continue };
+            if raw.is_empty() {
+                continue;
+            }
+            let argv: Vec<String> = raw
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect();
+            if argv.is_empty() {
+                continue;
+            }
+            let a0 = cmd_basename(&argv[0]);
+            let a1 = argv.get(1).map(|s| s.as_str()).unwrap_or("");
+            let a1_base = cmd_basename(a1);
+
+            let is_gui = a0 == "apt-ohos-gui-start"
+                || ((a0 == "bash" || a0 == "sh") && a1_base == "apt-ohos-gui-start")
+                || (a0 == "Xtigervnc" && argv.iter().skip(1).any(|a| a == ":1"))
+                || a0 == "apt-ohos-wm-bridge"
+                || a0 == "openbox"
+                || (a0 == "dbus-daemon"
+                    && argv
+                        .iter()
+                        .skip(1)
+                        .any(|a| a == "--address=unix:path=/run/apt-ohos-xdg/bus"));
+
+            let is_gpu = a0 == "apt-ohos-gpu-start"
+                || ((a0 == "bash" || a0 == "sh") && a1_base == "apt-ohos-gpu-start")
+                || (a0 == "virgl_test_server"
+                    && argv
+                        .iter()
+                        .skip(1)
+                        .any(|a| a == &virgl_sock || a.ends_with("/tmp/.virgl_test")));
+
+            if (match_gui && is_gui) || (match_gpu && is_gpu) {
+                found.push((pid, argv.join(" ")));
+            }
+        }
+        found
+    };
+
+    let targets = find_targets();
+    if targets.is_empty() {
+        return;
+    }
+    emitter.log(&format!("清理残留后台服务进程 ({} 个)...", targets.len()));
+    for (pid, _) in &targets {
+        unsafe {
+            kill(*pid, 15 /* SIGTERM */);
+        }
+    }
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(80));
+        if find_targets().is_empty() {
+            return;
+        }
+    }
+    for (pid, _) in find_targets() {
+        unsafe {
+            kill(pid, 9 /* SIGKILL */);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(120));
+}
+
 pub fn control_service(root: &Path, action: &str, target: &str, emitter: &EventEmitter) -> Result<(), String> {
     match target {
-        "gpu" => run_systemctl(root, action, "apt-ohos-gpu", emitter),
-        "gui" => run_systemctl(root, action, "apt-ohos-gui", emitter),
+        "gpu" => {
+            if action == "stop" {
+                let _ = run_systemctl(root, "stop", "apt-ohos-gpu", emitter);
+                cleanup_orphan_daemons(root, "gpu", emitter);
+                Ok(())
+            } else if action == "restart" {
+                let _ = run_systemctl(root, "stop", "apt-ohos-gpu", emitter);
+                cleanup_orphan_daemons(root, "gpu", emitter);
+                run_systemctl(root, "start", "apt-ohos-gpu", emitter)
+            } else {
+                run_systemctl(root, action, "apt-ohos-gpu", emitter)
+            }
+        }
+        "gui" => {
+            if action == "stop" {
+                let _ = run_systemctl(root, "stop", "apt-ohos-gui", emitter);
+                cleanup_orphan_daemons(root, "gui", emitter);
+                Ok(())
+            } else if action == "restart" {
+                let _ = run_systemctl(root, "stop", "apt-ohos-gui", emitter);
+                cleanup_orphan_daemons(root, "gui", emitter);
+                run_systemctl(root, "start", "apt-ohos-gui", emitter)
+            } else {
+                run_systemctl(root, action, "apt-ohos-gui", emitter)
+            }
+        }
         "all" => {
             if action == "stop" {
                 let _ = run_systemctl(root, "stop", "apt-ohos-gui", emitter);
                 let _ = run_systemctl(root, "stop", "apt-ohos-gpu", emitter);
+                cleanup_orphan_daemons(root, "all", emitter);
                 Ok(())
+            } else if action == "restart" {
+                let _ = run_systemctl(root, "stop", "apt-ohos-gui", emitter);
+                let _ = run_systemctl(root, "stop", "apt-ohos-gpu", emitter);
+                cleanup_orphan_daemons(root, "all", emitter);
+                run_systemctl(root, "start", "apt-ohos-gpu", emitter)?;
+                run_systemctl(root, "start", "apt-ohos-gui", emitter)
             } else {
                 run_systemctl(root, action, "apt-ohos-gpu", emitter)?;
                 run_systemctl(root, action, "apt-ohos-gui", emitter)
@@ -522,9 +727,12 @@ pub fn install_gui_stack(
         let resolved_hap = match hap_path {
             Some(p) => p.to_path_buf(),
             None => {
+                let manifest = fetch_remote_manifest(dist_dir).ok();
+                let hap_sha = manifest.as_ref().map(|m| m.hap_sha256.as_str());
                 let hap_fallback_urls = default_release_urls(UNSIGNED_HAP_NAME, emitter);
                 resolve_artifact(
                     UNSIGNED_HAP_NAME,
+                    hap_sha,
                     dist_dir,
                     release_base,
                     cache_dir,
@@ -556,6 +764,10 @@ pub fn install_full(cfg: &InstallConfig, emitter: &EventEmitter) -> Result<(), S
     emitter.progress(5, "检查目标目录与制品...");
     fs::create_dir_all(&cfg.cache_dir).map_err(|e| e.to_string())?;
 
+    let manifest = fetch_remote_manifest(&cfg.dist_dir).ok();
+    let rt_expected_sha = manifest.as_ref().map(|m| m.runtime_sha256.as_str());
+    let hap_expected_sha = manifest.as_ref().map(|m| m.hap_sha256.as_str());
+
     let ubuntu_urls: Vec<String> = vec![
         "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cdimage/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz".to_string(),
         "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz".to_string(),
@@ -563,6 +775,7 @@ pub fn install_full(cfg: &InstallConfig, emitter: &EventEmitter) -> Result<(), S
     let runtime_fallback_urls = default_release_urls(RUNTIME_TAR_NAME, emitter);
     let runtime_tar = resolve_artifact(
         RUNTIME_TAR_NAME,
+        rt_expected_sha,
         &cfg.dist_dir,
         &cfg.release_base,
         &cfg.cache_dir,
@@ -572,6 +785,7 @@ pub fn install_full(cfg: &InstallConfig, emitter: &EventEmitter) -> Result<(), S
     emitter.progress(12, "准备基础根文件系统镜像...");
     let ubuntu_tar = resolve_artifact(
         UBUNTU_TAR_NAME,
+        None,
         &cfg.dist_dir,
         &cfg.release_base,
         &cfg.cache_dir,
@@ -582,6 +796,7 @@ pub fn install_full(cfg: &InstallConfig, emitter: &EventEmitter) -> Result<(), S
         let hap_urls = default_release_urls(UNSIGNED_HAP_NAME, emitter);
         Some(resolve_artifact(
             UNSIGNED_HAP_NAME,
+            hap_expected_sha,
             &cfg.dist_dir,
             &cfg.release_base,
             &cfg.cache_dir,
@@ -600,6 +815,8 @@ pub fn install_full(cfg: &InstallConfig, emitter: &EventEmitter) -> Result<(), S
         let _ = control_service(&root, "stop", "all", emitter);
         emitter.log(&format!("清理旧目录 {} ...", root.display()));
         fs::remove_dir_all(&root).map_err(|e| format!("清理 {} 失败: {}", root.display(), e))?;
+    } else {
+        cleanup_orphan_daemons(&root, "all", emitter);
     }
     fs::create_dir_all(&root).map_err(|e| format!("创建 {} 失败: {}", root.display(), e))?;
 
@@ -982,6 +1199,8 @@ pub fn uninstall_all(
     emitter.step(1, total, "stop", "停止后台 GPU / GUI 服务", "running");
     if root.exists() {
         let _ = control_service(root, "stop", "all", emitter);
+    } else {
+        cleanup_orphan_daemons(root, "all", emitter);
     }
     emitter.step(1, total, "stop", "停止后台 GPU / GUI 服务", "done");
 
@@ -1003,6 +1222,13 @@ pub fn uninstall_all(
     } else {
         emitter.log("目录已不存在，跳过。");
     }
+    // Remove stale metadata & cached release artifacts (preserve immutable Ubuntu base tarball)
+    let _ = fs::remove_file(home_dir().join(".apt-ohos-meta.json"));
+    let cache_root = env::var("APT_OHOS_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp/apt-ohos-cache"));
+    let _ = fs::remove_file(cache_root.join(RUNTIME_TAR_NAME));
+    let _ = fs::remove_file(cache_root.join(UNSIGNED_HAP_NAME));
     emitter.step(rm_step, total, "remove", &format!("删除 {}", root.display()), "done");
     emitter.done(true, "apt-ohos 已彻底卸载");
     Ok(())

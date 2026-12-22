@@ -12,8 +12,24 @@ if [[ ! -x "$SERVER" ]]; then
     exit 1
 fi
 
+# Sweep any stale virgl_test_server bound to the same socket path (exact argv[0] match)
+for _p in /proc/[0-9]*; do
+    _p="${_p#/proc/}"
+    [[ "$_p" == "$$" || "$_p" == "${PPID:-0}" ]] && continue
+    [[ -r "/proc/$_p/cmdline" ]] || continue
+    _a0=""
+    IFS= read -r -d '' _a0 < "/proc/$_p/cmdline" || true
+    [[ "${_a0##*/}" == "virgl_test_server" ]] || continue
+    if tr '\0' '\n' < "/proc/$_p/cmdline" 2>/dev/null | grep -qxF "$SOCK"; then
+        kill -TERM "$_p" 2>/dev/null || true
+        sleep 0.2
+        kill -KILL "$_p" 2>/dev/null || true
+    fi
+done
+
 mkdir -p "$ROOT/tmp"
 rm -f "$SOCK"
+umask 0000
 export VTEST_SHM_DIR="$ROOT/tmp"
 unset LD_LIBRARY_PATH LD_PRELOAD
 exec "$SERVER" --use-egl-surfaceless --use-gles --socket-path "$SOCK"

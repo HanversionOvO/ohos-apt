@@ -236,8 +236,12 @@ install_bin() {
     _i_dst="$2"
     cp -f "$_i_src" "${_i_dst}.new"
     chmod 0755 "${_i_dst}.new"
-    if command -v selfsign >/dev/null 2>&1; then
-        selfsign --force "${_i_dst}.new" >/dev/null 2>&1 || true
+    # Release binaries are already self-signed before SHA256SUMS/version.json generation.
+    # Only re-sign if execution check fails so local SHA-256 matches version.json.
+    if ! "${_i_dst}.new" --help >/dev/null 2>&1 && ! "${_i_dst}.new" --version >/dev/null 2>&1; then
+        if command -v selfsign >/dev/null 2>&1; then
+            selfsign --force "${_i_dst}.new" >/dev/null 2>&1 || true
+        fi
     fi
     mv -f "${_i_dst}.new" "$_i_dst"
 }

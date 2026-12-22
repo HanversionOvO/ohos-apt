@@ -807,10 +807,13 @@ static bool ensure_window_shm(TrackedWindow *w, int width, int height) {
     shmctl(w->shm_info.shmid, IPC_RMID, NULL);
     w->shm_info.shmid = -1;
     if (g_x11_err) {
-        XShmDetach(g_dpy, &w->shm_info);
+        /* XShmAttach failed on the server: do NOT call XShmDetach (that would
+         * queue an async BadShmSeg error that aborts the XGetImage fallback!). */
         shmdt(w->shm_info.shmaddr);
         w->shm_info.shmaddr = NULL;
         XDestroyImage(xim);
+        fprintf(stderr, "[wm-bridge] MIT-SHM XShmAttach error=%d; falling back to XGetImage\n", g_x11_err);
+        g_has_shm = false;
         return false;
     }
     w->shm_img = xim;

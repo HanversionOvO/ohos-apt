@@ -461,11 +461,19 @@ fn install_selfsigned_bin(src: &Path, dst: &Path, emitter: &EventEmitter) -> Res
     let _ = fs::remove_file(&tmp);
     fs::copy(src, &tmp).map_err(|e| format!("复制 {} 失败: {}", dst.display(), e))?;
     chmod_mode(&tmp, 0o755);
-    if let Some(selfsign) = find_host_tool("selfsign") {
-        let _ = Command::new(selfsign)
-            .args(["--force", &tmp.to_string_lossy()])
-            .env("PATH", host_path_env())
-            .output();
+    let already_runs = Command::new(&tmp)
+        .arg("--help")
+        .env("PATH", host_path_env())
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !already_runs {
+        if let Some(selfsign) = find_host_tool("selfsign") {
+            let _ = Command::new(selfsign)
+                .args(["--force", &tmp.to_string_lossy()])
+                .env("PATH", host_path_env())
+                .output();
+        }
     }
     fs::rename(&tmp, dst).map_err(|e| {
         let _ = fs::remove_file(&tmp);
