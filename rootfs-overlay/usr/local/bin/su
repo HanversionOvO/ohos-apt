@@ -1,0 +1,84 @@
+#!/bin/sh
+# apt-ohos virtual user switch (`su`) for HarmonyOS PC.
+# Supports `su`, `su -`, `su <user>`, `su - <user>`, `su -c <cmd> <user>`, `su -s <shell>`.
+set -eu
+
+login_shell=0
+preserve_env=0
+custom_shell=""
+cmd_str=""
+target_user="root"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -| -l | --login) login_shell=1; shift ;;
+        -m | -p | --preserve-environment) preserve_env=1; shift ;;
+        -s | --shell)
+            shift
+            [ "$#" -gt 0 ] && { custom_shell="$1"; shift; } ;;
+        --shell=*) custom_shell="${1#--shell=}"; shift ;;
+        -c | --command)
+            shift
+            [ "$#" -gt 0 ] && { cmd_str="$1"; shift; } ;;
+        --command=*) cmd_str="${1#--command=}"; shift ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) target_user="$1"; shift; break ;;
+    esac
+done
+
+pw_line="$(awk -F: -v n="$target_user" '$1 == n { print; exit }' /etc/passwd 2>/dev/null || true)"
+if [ -n "$pw_line" ]; then
+    pw_name="$(printf '%s' "$pw_line" | cut -d: -f1)"
+    pw_uid="$(printf '%s' "$pw_line" | cut -d: -f3)"
+    pw_gid="$(printf '%s' "$pw_line" | cut -d: -f4)"
+    pw_home="$(printf '%s' "$pw_line" | cut -d: -f6)"
+    pw_shell="$(printf '%s' "$pw_line" | cut -d: -f7)"
+elif [ "$target_user" = "root" ]; then
+    pw_name="root"; pw_uid="0"; pw_gid="0"; pw_home="/root"; pw_shell="/bin/bash"
+else
+    printf 'su: user %s does not exist\n' "$target_user" >&2
+    exit 1
+fi
+
+export APT_OHOS_UID="$pw_uid"
+export APT_OHOS_GID="$pw_gid"
+
+if [ "$preserve_env" -eq 0 ]; then
+    export USER="$pw_name"
+    export LOGNAME="$pw_name"
+    if [ -n "$pw_home" ]; then
+        export HOME="$pw_home"
+        export XDG_CONFIG_HOME="${HOME}/.config"
+        export XDG_CACHE_HOME="${HOME}/.cache"
+        export XDG_DATA_HOME="${HOME}/.local/share"
+        export XDG_STATE_HOME="${HOME}/.local/state"
+    fi
+fi
+
+sh_bin="${custom_shell:-$pw_shell}"
+if [ -z "$sh_bin" ] || [ ! -x "$sh_bin" ] || [ "$sh_bin" = "/usr/sbin/nologin" ] || [ "$sh_bin" = "/bin/false" ]; then
+    if [ -x /bin/bash ]; then
+        sh_bin="/bin/bash"
+    else
+        sh_bin="/bin/sh"
+    fi
+fi
+export SHELL="$sh_bin"
+
+if [ "$login_shell" -eq 1 ] && [ -n "$pw_home" ] && [ -d "$pw_home" ]; then
+    cd "$pw_home"
+fi
+
+if [ -n "$cmd_str" ]; then
+    if [ "$login_shell" -eq 1 ]; then
+        exec "$sh_bin" -l -c "$cmd_str" "$@"
+    else
+        exec "$sh_bin" -c "$cmd_str" "$@"
+    fi
+fi
+
+if [ "$login_shell" -eq 1 ]; then
+    exec "$sh_bin" -l "$@"
+fi
+exec "$sh_bin" "$@"

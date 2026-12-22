@@ -13,6 +13,7 @@ export interface SystemStatus {
   envConfigured: boolean;
   activated: boolean;
   inLinuxEnv: boolean;
+  linuxUser: string;
   linuxShell: string;
   linuxHome: string;
   installedShells: string[];
@@ -222,8 +223,9 @@ export async function queryStatus(root = defaultRoot()): Promise<SystemStatus> {
       envConfigured: false,
       activated: false,
       inLinuxEnv: false,
+      linuxUser: "harmonyos",
       linuxShell: "/bin/bash",
-      linuxHome: "/root",
+      linuxHome: "/home/harmonyos",
       installedShells: [],
       guiPackagesInstalled: false,
       gpuBridgeInstalled: false,

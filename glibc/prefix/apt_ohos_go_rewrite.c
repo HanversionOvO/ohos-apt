@@ -175,7 +175,7 @@ go_path_dispatch (uint64_t *regs)
 					      b1, sizeof (b1));
 	r = __ao_raw_svc6 (54, (long) regs[0], (long) (uintptr_t) p,
 			   (long) regs[2], (long) regs[3], (long) regs[4], 0);
-	if (r == -1 && __apt_ohos_active (__apt_ohos_get_root ()))
+	if (r == -1 && __apt_ohos_allow_chown_eperm ((uid_t) regs[2], (gid_t) regs[3]))
 	  r = 0;
 	regs[0] = (uint64_t) r;
 	return;
@@ -192,7 +192,8 @@ go_path_dispatch (uint64_t *regs)
 	    uint8_t *st = (uint8_t *) (uintptr_t) regs[2];
 	    uint32_t ogid = *(uint32_t *) (st + 28);
 	    __apt_ohos_fix_stat_mode (p, ogid, (mode_t *) (st + 16));
-	    __apt_ohos_fix_stat_ids ((uid_t *) (st + 24), (gid_t *) (st + 28));
+	    __apt_ohos_fix_stat_ids_at ((int) regs[0], p,
+					(uid_t *) (st + 24), (gid_t *) (st + 28));
 	  }
 	regs[0] = (uint64_t) r;
 	return;
@@ -209,7 +210,8 @@ go_path_dispatch (uint64_t *regs)
 	    uint8_t *stx = (uint8_t *) (uintptr_t) regs[4];
 	    uint32_t ogid = *(uint32_t *) (stx + 24);
 	    __apt_ohos_fix_stat_mode_u16 (p, ogid, (uint16_t *) (stx + 28));
-	    __apt_ohos_fix_stat_ids ((uid_t *) (stx + 20), (gid_t *) (stx + 24));
+	    __apt_ohos_fix_stat_ids_at ((int) regs[0], p,
+					(uid_t *) (stx + 20), (gid_t *) (stx + 24));
 	  }
 	regs[0] = (uint64_t) r;
 	return;
@@ -361,7 +363,8 @@ go_path_dispatch (uint64_t *regs)
 	  uint8_t *st = (uint8_t *) (uintptr_t) regs[1];
 	  uint32_t ogid = *(uint32_t *) (st + 28);
 	  __apt_ohos_fix_fstat_mode ((int) regs[0], ogid, (mode_t *) (st + 16));
-	  __apt_ohos_fix_stat_ids ((uid_t *) (st + 24), (gid_t *) (st + 28));
+	  __apt_ohos_fix_fstat_ids ((int) regs[0],
+				    (uid_t *) (st + 24), (gid_t *) (st + 28));
 	}
       regs[0] = (uint64_t) r;
       return;
@@ -393,7 +396,10 @@ go_svc_dispatch (uint64_t *regs)
     case 51: /* chroot */
       if (__apt_ohos_active (__apt_ohos_get_root ()))
 	{
-	  regs[0] = (regs[0] == 0) ? (uint64_t) (-14L) : 0;
+	  if (__apt_ohos_ids.euid != 0)
+	    regs[0] = (uint64_t) (-1L); /* -EPERM */
+	  else
+	    regs[0] = (regs[0] == 0) ? (uint64_t) (-14L) : 0;
 	  return;
 	}
       break;
@@ -402,7 +408,7 @@ go_svc_dispatch (uint64_t *regs)
       {
 	long r = __ao_raw_svc6 (55, (long) regs[0], (long) regs[1],
 				(long) regs[2], 0, 0, 0);
-	if (r == -1 && __apt_ohos_active (__apt_ohos_get_root ()))
+	if (r == -1 && __apt_ohos_allow_chown_eperm ((uid_t) regs[1], (gid_t) regs[2]))
 	  r = 0;
 	regs[0] = (uint64_t) r;
 	return;

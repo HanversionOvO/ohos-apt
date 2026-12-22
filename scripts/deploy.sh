@@ -49,7 +49,10 @@ fi
 mkdir -p "$ROOT"
 
 tar --no-same-owner --no-same-permissions -xzf "$UBUNTU_TAR" -C "$ROOT"
-mkdir -p "$ROOT/tmp" "$ROOT/dev/shm" "$ROOT/run/empty-pci" "$ROOT/root/.config" "$ROOT/root/.cache" "$ROOT/root/.local/share/applications" "$ROOT/home" "$ROOT/opt" "$ROOT/rt/lib" "$ROOT/rt/sbin" "$ROOT/rt/bin" "$ROOT/usr/libexec"
+mkdir -p "$ROOT/tmp" "$ROOT/var/tmp" "$ROOT/run/lock" "$ROOT/dev/shm" "$ROOT/run/empty-pci" \
+    "$ROOT/home/harmonyos/.config" "$ROOT/home/harmonyos/.cache" "$ROOT/home/harmonyos/.local/share/applications" \
+    "$ROOT/root/.config" "$ROOT/root/.cache" "$ROOT/opt" "$ROOT/rt/lib" "$ROOT/rt/sbin" "$ROOT/rt/bin" "$ROOT/usr/libexec"
+chmod 1777 "$ROOT/tmp" "$ROOT/var/tmp" "$ROOT/run/lock" "$ROOT/dev/shm" 2>/dev/null || true
 chmod 1777 "$ROOT/tmp" "$ROOT/dev/shm" 2>/dev/null || chmod 0777 "$ROOT/tmp" "$ROOT/dev/shm"
 chmod 0555 "$ROOT/run/empty-pci"
 
@@ -129,6 +132,8 @@ chmod 0755 "$ROOT/usr/libexec/apt-ohos-systemctl"
 mkdir -p "$ROOT/usr/local/bin"
 cp -f "$PROJECT_DIR/rootfs-overlay/usr/local/bin/sudo" "$ROOT/usr/local/bin/sudo"
 chmod 0755 "$ROOT/usr/local/bin/sudo"
+cp -f "$PROJECT_DIR/rootfs-overlay/usr/local/bin/su" "$ROOT/usr/local/bin/su"
+chmod 0755 "$ROOT/usr/local/bin/su"
 cp -f "$PROJECT_DIR/rootfs-overlay/usr/local/bin/apt-ohos" "$ROOT/usr/local/bin/apt-ohos"
 chmod 0755 "$ROOT/usr/local/bin/apt-ohos"
 cp -f "$PROJECT_DIR/rootfs-overlay/usr/local/bin/ohos-host" "$ROOT/usr/local/bin/ohos-host"
@@ -207,13 +212,13 @@ echo "==> Relocating & self-signing entire rootfs tree (ELFs, shebangs, symlinks
 "$CLI_BIN" relocate --root "$ROOT" "$ROOT/rt" "$ROOT/usr" "$ROOT/etc" "$ROOT/var"
 
 echo "==> Generating initial /etc/ld.so.cache inside $ROOT..."
-"$ROOT/rt/sbin/ldconfig"
+APT_OHOS_UID=0 APT_OHOS_GID=0 "$ROOT/rt/sbin/ldconfig"
 
 echo "==> Holding core patched packages (libc-bin, dpkg)..."
 # Note: libc6 is intentionally NOT held so libc6-dev/gcc/build-essential can
 # upgrade across Ubuntu 24.04 point releases; patched glibc lives in $ROOT/rt/lib
 # and is protected by 00-apt-ohos-rt.conf + /usr/libexec/apt-ohos-post-dpkg.
-printf "libc-bin hold\ndpkg hold\n" | "$ROOT/usr/bin/dpkg" --set-selections
+printf "libc-bin hold\ndpkg hold\n" | APT_OHOS_UID=0 APT_OHOS_GID=0 "$ROOT/usr/bin/dpkg" --set-selections
 
 # Copy alacritty terminfo from Harmonybrew if available (ubuntu-base only ships ncurses-base)
 BREW_PREFIX="${HOMEBREW_PREFIX:-/storage/Users/currentUser/.harmonybrew}"

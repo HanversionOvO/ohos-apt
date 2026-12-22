@@ -961,7 +961,7 @@ class FullscreenTui {
 
   private readonly shellPresets = [
     { path: "/bin/bash", pkg: "bash", name: "Bash (/bin/bash)", desc: "标准 Linux Shell，内置补全与彩色提示符（默认）" },
-    { path: "/usr/bin/zsh", pkg: "zsh", name: "Zsh (/usr/bin/zsh)", desc: "强大的 Linux Zsh（独立 /root/.zshrc，未装时自动 apt 安装）" },
+    { path: "/usr/bin/zsh", pkg: "zsh", name: "Zsh (/usr/bin/zsh)", desc: "强大的 Linux Zsh（独立 /home/harmonyos/.zshrc，未装时自动 apt 安装）" },
     { path: "/usr/bin/fish", pkg: "fish", name: "Fish (/usr/bin/fish)", desc: "开箱即用的智能补全 Shell（未装时自动 apt 安装）" },
     { path: "/bin/sh", pkg: "dash", name: "POSIX Sh (/bin/sh)", desc: "轻量标准 POSIX dash" },
   ];
@@ -970,14 +970,14 @@ class FullscreenTui {
     const st = this.state.status;
     const isAct = Boolean(st?.activated);
     return [
-      { key: "1", icon: "❯_", title: "立即进入纯净 Linux 终端 (apt-ohos enter)", desc: `启动 ${st?.linuxShell || "/bin/bash"}，独立 /root 家目录 + 宿主机文件软链` },
+      { key: "1", icon: "❯_", title: "立即进入纯净 Linux 终端 (apt-ohos enter)", desc: `以普通用户 ${st?.linuxUser || "harmonyos"} 启动 ${st?.linuxShell || "/bin/bash"}，独立 ${st?.linuxHome || "/home/harmonyos"} 家目录` },
       {
         key: "2",
         icon: isAct ? "⏸ " : "▶ ",
         title: isAct ? "停用默认终端接管 (apt-ohos deactivate)" : "激活默认终端接管 (apt-ohos activate)",
         desc: isAct
           ? "关闭新终端自动进入 Linux，恢复原生鸿蒙终端（零污染 HarmonyBrew）"
-          : "开启后新开终端自动接管为纯净 Linux ARM64 环境（独立 /root 家目录）",
+          : `开启后新开终端自动接管为纯净 Linux ARM64 环境（用户 ${st?.linuxUser || "harmonyos"}，支持 sudo）`,
       },
       { key: "3", icon: "🐚", title: `切换默认 Linux Shell (当前: ${st?.linuxShell || "/bin/bash"})`, desc: "在 Linux 版 bash / zsh / fish / sh 间切换（未装可一键安装）" },
       { key: "4", icon: "↻ ", title: "更新软件源并升级已安装包 (apt update && upgrade)", desc: "在纯净 Linux 环境中同步仓库索引并升级全部已装 APT 软件" },
@@ -1084,9 +1084,9 @@ class FullscreenTui {
       }
       case 3:
         await this.runInteractiveSubprocess(
-          [findEngineBinary(), "run", "--root", root, "--bin-dir", defaultBinDir(), "--", "/bin/bash", "-c", "apt update && apt upgrade -y"],
+          [findEngineBinary(), "run", "--root", root, "--bin-dir", defaultBinDir(), "--", "/bin/bash", "-c", "sudo apt update && sudo apt upgrade -y"],
           hostEnv(),
-          "==> 正在纯净 Linux 环境中执行 apt update && apt upgrade -y ...",
+          "==> 正在纯净 Linux 环境中执行 sudo apt update && sudo apt upgrade -y ...",
           true
         );
         await this.refreshStatus();
@@ -1163,10 +1163,12 @@ class FullscreenTui {
   private async launchLinuxShell(): Promise<void> {
     const root = this.state.status?.root || this.state.installRoot;
     const sh = this.state.status?.linuxShell || "/bin/bash";
+    const user = this.state.status?.linuxUser || "harmonyos";
+    const home = this.state.status?.linuxHome || "/home/harmonyos";
     await this.runInteractiveSubprocess(
       [findEngineBinary(), "enter", "--root", root, "--bin-dir", defaultBinDir()],
       hostEnv(),
-      `==> 已进入纯净 Linux ARM64 终端 (${sh} · 独立家目录 /root)，输入 exit 返回控制台；ohos-host 可临时调用宿主机命令`,
+      `==> 已进入纯净 Linux ARM64 终端 (${user}@linux · ${sh} · ${home})，输入 exit 返回；sudo 可提权，ohos-host 可调用宿主机`,
       false
     );
     await this.refreshStatus();
@@ -1207,7 +1209,7 @@ class FullscreenTui {
               "--",
               "/bin/bash",
               "-c",
-              `apt update && apt install -y ${picked.pkg}`,
+              `sudo apt update && sudo apt install -y ${picked.pkg}`,
             ],
             hostEnv(),
             `==> 正在通过 APT 安装 Linux 版 ${picked.pkg} ...`,
@@ -1678,7 +1680,7 @@ class FullscreenTui {
     }
 
     cfgLines.push("");
-    cfgLines.push(`  ${C.emerald}✓${C.reset} ${C.subtext}纯净隔离接管:${C.reset} ${C.text}安装后默认接管新开终端进入纯净 Linux 环境（独立 /root 家目录，零污染 HarmonyBrew，可随时停用）${C.reset}`);
+    cfgLines.push(`  ${C.emerald}✓${C.reset} ${C.subtext}纯净隔离接管:${C.reset} ${C.text}安装后默认以普通用户 harmonyos (/home/harmonyos，支持 sudo) 接管新开终端，零污染 HarmonyBrew${C.reset}`);
     cfgLines.push("");
 
     const startSelected = this.state.wizardCursor === 3;
@@ -1867,16 +1869,16 @@ class FullscreenTui {
     ];
 
     if (st?.installed) {
-      lines.push(`${C.subtext}安装路径:${C.reset} ${C.text}${st.root}${C.reset}  │  ${C.subtext}独立家目录:${C.reset} ${C.text}${st.linuxHome || "/root"}${C.reset} ${C.dim}(已软链 ~/Documents ~/Download ~/host)${C.reset}`);
+      lines.push(`${C.subtext}安装路径:${C.reset} ${C.text}${st.root}${C.reset}  │  ${C.subtext}Linux 用户:${C.reset} ${C.text}${st.linuxUser || "harmonyos"} (${st.linuxHome || "/home/harmonyos"})${C.reset}`);
       lines.push(`${C.subtext}运行环境:${C.reset} ${C.text}${st.ubuntuVersion || "Linux ARM64"}${C.reset} (${st.packageCount} 个软件包 · 默认 Shell ${st.linuxShell || "/bin/bash"})`);
       lines.push(`${C.subtext}终端接管:${C.reset} ${st.activated ? `${C.emerald}● 已激活${C.reset} ${C.dim}(新开终端自动进入纯净 Linux，不污染 HarmonyBrew)${C.reset}` : `${C.amber}○ 已停用${C.reset} ${C.dim}(可用 apt-ohos activate 重新启用)${C.reset}`}`);
       lines.push(`${C.subtext}GUI/GPU :${C.reset} ${st.guiPackagesInstalled ? `${C.emerald}✓ 已安装${C.reset}` : `${C.subtext}未安装 (可在管理控制台随时安装)${C.reset}`}  │  HAP: ${st.hapInstalled ? `${C.emerald}✓ com.aptohos.display${C.reset}` : `${C.subtext}未安装${C.reset}`}`);
       lines.push("");
       lines.push(`${C.cyan}快速上手:${C.reset}`);
-      lines.push(`  • ${C.text}新开终端 / apt-ohos activate${C.reset} ${C.dim}# 自动进入 100% 纯净 Linux ARM64 Shell${C.reset}`);
-      lines.push(`  • ${C.text}apt update && apt install${C.reset}    ${C.dim}# 直接安装 Linux ARM64 软件包（如 zsh / git / python3）${C.reset}`);
-      lines.push(`  • ${C.text}ohos-host [命令]${C.reset}             ${C.dim}# 在 Linux 内随时临时切回纯净鸿蒙环境 / 运行 brew、hdc${C.reset}`);
-      lines.push(`  • ${C.text}apt-ohos deactivate${C.reset}          ${C.dim}# 随时停用默认接管，恢复原生鸿蒙终端${C.reset}`);
+      lines.push(`  • ${C.text}新开终端 / apt-ohos activate${C.reset}     ${C.dim}# 自动进入纯净 Linux Shell（普通用户 harmonyos）${C.reset}`);
+      lines.push(`  • ${C.text}sudo apt update && sudo apt install${C.reset} ${C.dim}# 安装 Linux ARM64 软件包（如 zsh / git / python3）${C.reset}`);
+      lines.push(`  • ${C.text}ohos-host [命令]${C.reset}                 ${C.dim}# 在 Linux 内随时临时切回纯净鸿蒙环境 / 运行 brew、hdc${C.reset}`);
+      lines.push(`  • ${C.text}apt-ohos deactivate${C.reset}              ${C.dim}# 随时停用默认接管，恢复原生鸿蒙终端${C.reset}`);
     } else if (ok) {
       lines.push(`${C.subtext}apt-ohos 环境已清理完毕。随时运行 ${C.text}apt-ohos${C.subtext} 可重新进入安装向导。${C.reset}`);
     }
@@ -1913,7 +1915,7 @@ class FullscreenTui {
       "纯净 Linux ARM64 环境",
       [
         `${C.subtext}终端接管:${C.reset} ${actStr}`,
-        `${C.subtext}默认Shell:${C.reset} ${C.cyan}${st.linuxShell || "/bin/bash"}${C.reset}  ${C.subtext}家目录:${C.reset} ${C.text}${st.linuxHome || "/root"}${C.reset}`,
+        `${C.subtext}默认Shell:${C.reset} ${C.cyan}${st.linuxShell || "/bin/bash"}${C.reset}  ${C.subtext}用户:${C.reset} ${C.text}${st.linuxUser || "harmonyos"} (${st.linuxHome || "/home/harmonyos"})${C.reset}`,
         `${C.subtext}软件包  :${C.reset} ${C.cyan}${st.packageCount}${C.reset} ${C.subtext}已安装  ·  磁盘 ${C.text}${st.diskUsageMb} MB${C.reset}`,
         `${C.subtext}安装路径:${C.reset} ${C.text}${st.root}${C.reset}`,
         `${C.subtext}镜像源  :${C.reset} ${C.text}${mirrorName}${C.reset}`,
@@ -2061,7 +2063,7 @@ class FullscreenTui {
     const cur = this.state.status?.linuxShell || "/bin/bash";
     const installed = new Set(this.state.status?.installedShells || []);
     const lines = [
-      `${C.subtext}激活后将完全接管为所选 Linux ARM64 Shell（使用独立 /root 家目录配置，不影响宿主机 ~/.zshrc）。${C.reset}`,
+      `${C.subtext}激活后将完全接管为所选 Linux ARM64 Shell（使用独立 ${this.state.status?.linuxHome || "/home/harmonyos"} 家目录配置，不影响宿主机 ~/.zshrc）。${C.reset}`,
       "",
       ...this.shellPresets.map((sh, i) => {
         const sel = i === this.state.shellCursor;
@@ -2095,7 +2097,7 @@ class FullscreenTui {
         : `  ${txt}`;
 
     const lines = [
-      `${C.coral}${C.bold}⚠ 警告：此操作将彻底删除 ${root} 及其中的所有 Linux 软件包和 /root 家目录数据！${C.reset}`,
+      `${C.coral}${C.bold}⚠ 警告：此操作将彻底删除 ${root} 及其中的所有 Linux 软件包和用户家目录数据！${C.reset}`,
       `${C.subtext}同时会停止 GPU/GUI 后台服务并移除 ~/.zshrc 中的 apt-ohos 终端接管配置（不影响宿主机 ~/Documents 等文件）。${C.reset}`,
       "",
       row(0, `${chk} 同时卸载鸿蒙 GUI 显示容器 HAP (com.aptohos.display)`),

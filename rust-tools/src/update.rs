@@ -575,6 +575,7 @@ fn upgrade_runtime_inplace(
         "usr/sbin/policy-rc.d",
         "usr/bin/systemctl",
         "usr/local/bin/sudo",
+        "usr/local/bin/su",
         "usr/local/bin/apt-ohos",
         "usr/local/bin/ohos-host",
         "usr/libexec/apt-ohos-post-dpkg",
@@ -607,8 +608,9 @@ fn upgrade_runtime_inplace(
     ]);
     run_streamed(&mut rel_cmd, emitter, "relocate")?;
 
-    // 5. Refresh ldconfig, isolated Linux HOME (/root) & host RC takeover state
+    // 5. Refresh ldconfig, isolated Linux HOME (/home/harmonyos) & host RC takeover state
     let mut ld_cmd = Command::new(root.join("rt/sbin/ldconfig"));
+    ld_cmd.env("APT_OHOS_UID", "0").env("APT_OHOS_GID", "0");
     run_streamed(&mut ld_cmd, emitter, "ldconfig")?;
     init_linux_home(root)?;
     let keep_active = is_activated() || had_legacy_env_sh_block() || !is_host_rc_configured();

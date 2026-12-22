@@ -3,7 +3,7 @@
 set -euo pipefail
 
 export DISPLAY=":1"
-export HOME="${HOME:-/root}"
+export HOME="${HOME:-/home/harmonyos}"
 export XDG_RUNTIME_DIR="/run/apt-ohos-xdg"
 mkdir -p /tmp/.X11-unix "$XDG_RUNTIME_DIR"
 chmod 1777 /tmp/.X11-unix 2>/dev/null || chmod 0777 /tmp/.X11-unix

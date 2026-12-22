@@ -71,6 +71,8 @@ strip_cmd_prefix() {
 parse_unit() {
     local file="$1"
     SVC_TYPE="simple"
+    SVC_USER=""
+    SVC_GROUP=""
     SVC_WORKDIR=""
     SVC_PIDFILE=""
     SVC_EXEC_START=""
@@ -102,6 +104,8 @@ parse_unit() {
         val="$(printf '%s' "$val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
         case "$key" in
             Type) SVC_TYPE="$val" ;;
+            User) SVC_USER="$val" ;;
+            Group) SVC_GROUP="$val" ;;
             WorkingDirectory) SVC_WORKDIR="$val" ;;
             PIDFile) SVC_PIDFILE="$val" ;;
             Environment) SVC_ENVS+=("$val") ;;
@@ -157,6 +161,24 @@ svc_start() {
 
     # Prepare environment subshell setup
     local env_script=""
+    if [[ -n "$SVC_USER" ]]; then
+        local pw_line pw_uid pw_gid pw_home
+        pw_line="$(awk -F: -v n="$SVC_USER" '$1 == n { print; exit }' /etc/passwd 2>/dev/null || true)"
+        if [[ -n "$pw_line" ]]; then
+            pw_uid="$(printf '%s' "$pw_line" | cut -d: -f3)"
+            pw_gid="$(printf '%s' "$pw_line" | cut -d: -f4)"
+            pw_home="$(printf '%s' "$pw_line" | cut -d: -f6)"
+            if [[ -n "$SVC_GROUP" ]]; then
+                local gr_gid
+                gr_gid="$(awk -F: -v g="$SVC_GROUP" '$1 == g { print $3; exit }' /etc/group 2>/dev/null || true)"
+                [[ -n "$gr_gid" ]] && pw_gid="$gr_gid"
+            fi
+            env_script+="export APT_OHOS_UID=$(printf '%q' "$pw_uid") APT_OHOS_GID=$(printf '%q' "$pw_gid") USER=$(printf '%q' "$SVC_USER") LOGNAME=$(printf '%q' "$SVC_USER"); "
+            if [[ -n "$pw_home" ]]; then
+                env_script+="export HOME=$(printf '%q' "$pw_home") XDG_CONFIG_HOME=$(printf '%q' "${pw_home}/.config") XDG_CACHE_HOME=$(printf '%q' "${pw_home}/.cache") XDG_DATA_HOME=$(printf '%q' "${pw_home}/.local/share") XDG_STATE_HOME=$(printf '%q' "${pw_home}/.local/state"); "
+            fi
+        fi
+    fi
     for ef in "${SVC_ENVFILES[@]}"; do
         local optional=0
         if [[ "$ef" == -* ]]; then optional=1; ef="${ef#-}"; fi

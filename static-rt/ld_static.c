@@ -329,10 +329,10 @@ static long untranslate_link(const char *orig_path, char *buf, long n) {
 /* 3. Virtualized UID/GID state, stat normalization, & smart execve helpers   */
 /* -------------------------------------------------------------------------- */
 
-static uint32_t g_ruid = 0, g_euid = 0, g_suid = 0;
-static uint32_t g_rgid = 0, g_egid = 0, g_sgid = 0;
-static int g_ngroups = 1;
-static uint32_t g_groups[64];
+static uint32_t g_ruid = 1000, g_euid = 1000, g_suid = 1000;
+static uint32_t g_rgid = 1000, g_egid = 1000, g_sgid = 1000;
+static int g_ngroups = 2;
+static uint32_t g_groups[64] = { 1000, 27 };
 
 static int is_sensitive_dotdir(const char *path) {
     if (!path) return 0;
@@ -637,10 +637,129 @@ static long smart_execve(const char *orig_path, char *const argv[], char *const 
     return r;
 }
 
-static void fix_stat_ids(uint32_t *uidp, uint32_t *gidp) {
+static int ao_is_user_owned_vpath(const char *vpath) {
+    if (!vpath || vpath[0] != '/') return 0;
+    const char p_home[]  = "/home/harmonyos";
+    const char p_stor[]  = "/storage";
+    const char p_mnt[]   = "/mnt";
+    const char p_med[]   = "/media";
+    const char p_xdg[]   = "/run/apt-ohos-xdg";
+    const char p_tmp[]   = "/tmp";
+    const char p_vtmp[]  = "/var/tmp";
+    const char p_lock[]  = "/run/lock";
+    const char p_shm[]   = "/dev/shm";
+    if (ao_match_pfx(vpath, p_home) || ao_match_pfx(vpath, p_stor) ||
+        ao_match_pfx(vpath, p_mnt)  || ao_match_pfx(vpath, p_med)  ||
+        ao_match_pfx(vpath, p_xdg))
+        return 1;
+    if (ao_match_pfx(vpath, p_tmp)  && vpath[4] == '/' && vpath[5] != '\0') return 1;
+    if (ao_match_pfx(vpath, p_vtmp) && vpath[8] == '/' && vpath[9] != '\0') return 1;
+    if (ao_match_pfx(vpath, p_lock) && vpath[9] == '/' && vpath[10] != '\0') return 1;
+    if (ao_match_pfx(vpath, p_shm)  && vpath[8] == '/' && vpath[9] != '\0') return 1;
+    return 0;
+}
+
+static long ao_readlink_fd(int fd, char *buf, size_t bufsz) {
+    if (fd < 0 || bufsz < 2) return -1;
+    char fdpath[40];
+    const char pfx[] = "/proc/self/fd/";
+    size_t pos = sizeof(pfx) - 1;
+    ao_memcpy(fdpath, pfx, pos);
+    char digits[16];
+    int nd = 0;
+    unsigned int v = (unsigned int)fd;
+    do { digits[nd++] = (char)('0' + (v % 10U)); v /= 10U; } while (v > 0);
+    while (nd > 0) fdpath[pos++] = digits[--nd];
+    fdpath[pos] = '\0';
+    long n = raw_svc4(78 /* readlinkat */, -100, (long)(uintptr_t)fdpath,
+                      (long)(uintptr_t)buf, (long)(bufsz - 1));
+    if (n > 0) buf[n] = '\0';
+    return n;
+}
+
+static const char *ao_resolve_vpath(int dfd, const char *path, char *out, size_t outsz) {
+    if (outsz < 4) return NULL;
+    char absbuf[4096];
+    const char *abs = NULL;
+    if (path && path[0] == '/') {
+        abs = path;
+    } else {
+        char base[4096];
+        long bn = -1;
+        if (dfd == -100) {
+            bn = raw_svc3(17 /* getcwd */, (long)(uintptr_t)base, (long)sizeof(base), 0);
+            if (bn > 0) bn -= 1;
+        } else if (dfd >= 0) {
+            bn = ao_readlink_fd(dfd, base, sizeof(base));
+        }
+        if (bn <= 0 || base[0] != '/') return NULL;
+        base[bn] = '\0';
+        if (!path || path[0] == '\0' || (path[0] == '.' && path[1] == '\0')) {
+            ao_memcpy(absbuf, base, (size_t)bn + 1);
+            abs = absbuf;
+        } else if (path[0] == '.' && path[1] == '.' && (path[2] == '\0' || path[2] == '/')) {
+            size_t bl = (size_t)bn;
+            while (bl > 1 && base[bl - 1] == '/') bl--;
+            while (bl > 1 && base[bl - 1] != '/') bl--;
+            if (bl > 1) bl--;
+            base[bl] = '\0';
+            const char *rest = path + 2;
+            size_t rsl = ao_strlen(rest);
+            if (bl + rsl + 1 >= sizeof(absbuf)) return NULL;
+            ao_memcpy(absbuf, base, bl);
+            ao_memcpy(absbuf + bl, rest, rsl + 1);
+            abs = absbuf;
+        } else {
+            size_t bl = (size_t)bn;
+            while (bl > 1 && base[bl - 1] == '/') bl--;
+            const char *rel = path;
+            if (rel[0] == '.' && rel[1] == '/') rel += 2;
+            size_t rl = ao_strlen(rel);
+            if (bl + 1 + rl + 1 >= sizeof(absbuf)) return NULL;
+            ao_memcpy(absbuf, base, bl);
+            size_t pos = bl;
+            if (pos == 0 || absbuf[pos - 1] != '/') absbuf[pos++] = '/';
+            ao_memcpy(absbuf + pos, rel, rl + 1);
+            abs = absbuf;
+        }
+    }
+    const char *root = get_root();
+    size_t rlen = ao_strlen(root);
+    const char *v = abs;
+    if (ao_match_pfx(abs, root)) {
+        if (abs[rlen] == '\0') { out[0] = '/'; out[1] = '\0'; return out; }
+        v = abs + rlen;
+    }
+    size_t vlen = ao_strlen(v);
+    while (vlen > 1 && v[vlen - 1] == '/') vlen--;
+    if (vlen + 1 > outsz) return NULL;
+    ao_memcpy(out, v, vlen);
+    out[vlen] = '\0';
+    return out;
+}
+
+static void fix_stat_ids_at(int dfd, const char *path, uint32_t *uidp, uint32_t *gidp) {
+    int fix_u = (uidp && *uidp >= 20000000U);
+    int fix_g = (gidp && (*gidp >= 20000000U || *gidp == 1006U || *gidp == 1076U));
+    if (!fix_u && !fix_g) return;
     if (!root_is_active(get_root())) return;
-    if (uidp && *uidp >= 20000000U) *uidp = 0;
-    if (gidp && (*gidp >= 20000000U || *gidp == 1006U || *gidp == 1076U)) *gidp = 0;
+    char vbuf[4096];
+    const char *vpath = ao_resolve_vpath(dfd, path, vbuf, sizeof(vbuf));
+    uint32_t tu = g_euid, tg = g_egid;
+    if (vpath) {
+        int u = ao_is_user_owned_vpath(vpath);
+        tu = u ? 1000U : 0U;
+        tg = u ? 1000U : 0U;
+    }
+    if (fix_u) *uidp = tu;
+    if (fix_g) *gidp = tg;
+}
+
+static int allow_chown_eperm(uint32_t owner, uint32_t group) {
+    if (!root_is_active(get_root())) return 0;
+    if (g_euid == 0) return 1;
+    if ((owner == ~0U || owner == g_euid) && (group == ~0U || group == g_egid)) return 1;
+    return 0;
 }
 
 static long blocked_syscall_return(long nr) {
@@ -909,7 +1028,7 @@ static __attribute__((noinline)) void path_svc_dispatch(uint64_t *regs) {
         const char *p = translate_path((const char *)(uintptr_t)regs[1], b1, sizeof(b1));
         r = raw_svc6(54, (long)regs[0], (long)(uintptr_t)p,
                      (long)regs[2], (long)regs[3], (long)regs[4], 0);
-        if (r == -1 && root_is_active(get_root())) r = 0;
+        if (r == -1 && allow_chown_eperm((uint32_t)regs[2], (uint32_t)regs[3])) r = 0;
         regs[0] = (uint64_t)r;
         return;
     }
@@ -921,7 +1040,7 @@ static __attribute__((noinline)) void path_svc_dispatch(uint64_t *regs) {
             uint8_t *st = (uint8_t *)(uintptr_t)regs[2];
             uint32_t ogid = *(uint32_t *)(st + 28);
             fix_stat_mode(p, ogid, (uint32_t *)(st + 16));
-            fix_stat_ids((uint32_t *)(st + 24), (uint32_t *)(st + 28));
+            fix_stat_ids_at((int)regs[0], p, (uint32_t *)(st + 24), (uint32_t *)(st + 28));
         }
         regs[0] = (uint64_t)r;
         return;
@@ -933,7 +1052,7 @@ static __attribute__((noinline)) void path_svc_dispatch(uint64_t *regs) {
             uint8_t *st = (uint8_t *)(uintptr_t)regs[1];
             uint32_t ogid = *(uint32_t *)(st + 28);
             fix_fstat_mode((int)regs[0], ogid, (uint32_t *)(st + 16));
-            fix_stat_ids((uint32_t *)(st + 24), (uint32_t *)(st + 28));
+            fix_stat_ids_at((int)regs[0], "", (uint32_t *)(st + 24), (uint32_t *)(st + 28));
         }
         regs[0] = (uint64_t)r;
         return;
@@ -947,7 +1066,7 @@ static __attribute__((noinline)) void path_svc_dispatch(uint64_t *regs) {
             uint8_t *stx = (uint8_t *)(uintptr_t)regs[4];
             uint32_t ogid = *(uint32_t *)(stx + 24);
             fix_stat_mode_u16(p, ogid, (uint16_t *)(stx + 28));
-            fix_stat_ids((uint32_t *)(stx + 20), (uint32_t *)(stx + 24));
+            fix_stat_ids_at((int)regs[0], p, (uint32_t *)(stx + 20), (uint32_t *)(stx + 24));
         }
         regs[0] = (uint64_t)r;
         return;
@@ -1115,6 +1234,7 @@ static void static_svc_dispatch(uint64_t *regs) {
     /* Fast in-place virtualizations (zero large buffers on caller's stack!) */
     case 51: /* chroot */
         if (root_is_active(get_root())) {
+            if (g_euid != 0) { regs[0] = (uint64_t)(-1L); return; }
             regs[0] = (regs[0] == 0) ? (uint64_t)(-14L) : 0;
             return;
         }
@@ -1122,7 +1242,7 @@ static void static_svc_dispatch(uint64_t *regs) {
 
     case 55: /* fchown */ {
         long r = raw_svc3(55, (long)regs[0], (long)regs[1], (long)regs[2]);
-        if (r == -1 && root_is_active(get_root())) r = 0;
+        if (r == -1 && allow_chown_eperm((uint32_t)regs[1], (uint32_t)regs[2])) r = 0;
         regs[0] = (uint64_t)r;
         return;
     }
@@ -1155,38 +1275,70 @@ static void static_svc_dispatch(uint64_t *regs) {
     case 151: /* setfsuid */ regs[0] = g_euid; return;
     case 152: /* setfsgid */ regs[0] = g_egid; return;
     case 146: /* setuid */
-        if (root_is_active(get_root())) { g_ruid = g_euid = g_suid = (uint32_t)regs[0]; regs[0] = 0; return; }
+        if (root_is_active(get_root())) {
+            uint32_t u = (uint32_t)regs[0];
+            if (g_euid == 0) { g_ruid = g_euid = g_suid = u; regs[0] = 0; return; }
+            if (u == g_ruid || u == g_euid || u == g_suid) { g_euid = u; regs[0] = 0; return; }
+            regs[0] = (uint64_t)(-1L); return;
+        }
         break;
     case 144: /* setgid */
-        if (root_is_active(get_root())) { g_rgid = g_egid = g_sgid = (uint32_t)regs[0]; regs[0] = 0; return; }
+        if (root_is_active(get_root())) {
+            uint32_t g = (uint32_t)regs[0];
+            if (g_euid == 0) { g_rgid = g_egid = g_sgid = g; regs[0] = 0; return; }
+            if (g == g_rgid || g == g_egid || g == g_sgid) { g_egid = g; regs[0] = 0; return; }
+            regs[0] = (uint64_t)(-1L); return;
+        }
         break;
     case 145: /* setreuid */
         if (root_is_active(get_root())) {
-            if ((uint32_t)regs[0] != ~0U) g_ruid = (uint32_t)regs[0];
-            if ((uint32_t)regs[1] != ~0U) g_euid = (uint32_t)regs[1];
+            uint32_t ru = (uint32_t)regs[0], eu = (uint32_t)regs[1];
+            if (g_euid != 0) {
+                if (ru != ~0U && ru != g_ruid && ru != g_euid) { regs[0] = (uint64_t)(-1L); return; }
+                if (eu != ~0U && eu != g_ruid && eu != g_euid && eu != g_suid) { regs[0] = (uint64_t)(-1L); return; }
+            }
+            if (ru != ~0U) g_ruid = ru;
+            if (eu != ~0U) g_euid = eu;
             regs[0] = 0; return;
         }
         break;
     case 143: /* setregid */
         if (root_is_active(get_root())) {
-            if ((uint32_t)regs[0] != ~0U) g_rgid = (uint32_t)regs[0];
-            if ((uint32_t)regs[1] != ~0U) g_egid = (uint32_t)regs[1];
+            uint32_t rg = (uint32_t)regs[0], eg = (uint32_t)regs[1];
+            if (g_euid != 0) {
+                if (rg != ~0U && rg != g_rgid && rg != g_egid) { regs[0] = (uint64_t)(-1L); return; }
+                if (eg != ~0U && eg != g_rgid && eg != g_egid && eg != g_sgid) { regs[0] = (uint64_t)(-1L); return; }
+            }
+            if (rg != ~0U) g_rgid = rg;
+            if (eg != ~0U) g_egid = eg;
             regs[0] = 0; return;
         }
         break;
     case 147: /* setresuid */
         if (root_is_active(get_root())) {
-            if ((uint32_t)regs[0] != ~0U) g_ruid = (uint32_t)regs[0];
-            if ((uint32_t)regs[1] != ~0U) g_euid = (uint32_t)regs[1];
-            if ((uint32_t)regs[2] != ~0U) g_suid = (uint32_t)regs[2];
+            uint32_t ru = (uint32_t)regs[0], eu = (uint32_t)regs[1], su = (uint32_t)regs[2];
+            if (g_euid != 0) {
+                if (ru != ~0U && ru != g_ruid && ru != g_euid && ru != g_suid) { regs[0] = (uint64_t)(-1L); return; }
+                if (eu != ~0U && eu != g_ruid && eu != g_euid && eu != g_suid) { regs[0] = (uint64_t)(-1L); return; }
+                if (su != ~0U && su != g_ruid && su != g_euid && su != g_suid) { regs[0] = (uint64_t)(-1L); return; }
+            }
+            if (ru != ~0U) g_ruid = ru;
+            if (eu != ~0U) g_euid = eu;
+            if (su != ~0U) g_suid = su;
             regs[0] = 0; return;
         }
         break;
     case 149: /* setresgid */
         if (root_is_active(get_root())) {
-            if ((uint32_t)regs[0] != ~0U) g_rgid = (uint32_t)regs[0];
-            if ((uint32_t)regs[1] != ~0U) g_egid = (uint32_t)regs[1];
-            if ((uint32_t)regs[2] != ~0U) g_sgid = (uint32_t)regs[2];
+            uint32_t rg = (uint32_t)regs[0], eg = (uint32_t)regs[1], sg = (uint32_t)regs[2];
+            if (g_euid != 0) {
+                if (rg != ~0U && rg != g_rgid && rg != g_egid && rg != g_sgid) { regs[0] = (uint64_t)(-1L); return; }
+                if (eg != ~0U && eg != g_rgid && eg != g_egid && eg != g_sgid) { regs[0] = (uint64_t)(-1L); return; }
+                if (sg != ~0U && sg != g_rgid && sg != g_egid && sg != g_sgid) { regs[0] = (uint64_t)(-1L); return; }
+            }
+            if (rg != ~0U) g_rgid = rg;
+            if (eg != ~0U) g_egid = eg;
+            if (sg != ~0U) g_sgid = sg;
             regs[0] = 0; return;
         }
         break;
@@ -1670,6 +1822,43 @@ static int env_is_sigsys_only(char **envp) {
     return 0;
 }
 
+static int ao_parse_u32(const char *s, uint32_t *out) {
+    if (!s || *s < '0' || *s > '9') return 0;
+    uint32_t v = 0;
+    while (*s >= '0' && *s <= '9') { v = v * 10U + (uint32_t)(*s - '0'); s++; }
+    if (*s != '\0') return 0;
+    *out = v;
+    return 1;
+}
+
+static void init_ids_from_env(char **envp) {
+    uint32_t uid = 1000U, gid = 1000U;
+    int has_uid = 0, has_gid = 0;
+    const char k_uid[] = "APT_OHOS_UID=";
+    const char k_gid[] = "APT_OHOS_GID=";
+    for (; envp && *envp; envp++) {
+        if (ao_strncmp(*envp, k_uid, 13) == 0) {
+            if (ao_parse_u32(*envp + 13, &uid)) has_uid = 1;
+        } else if (ao_strncmp(*envp, k_gid, 13) == 0) {
+            if (ao_parse_u32(*envp + 13, &gid)) has_gid = 1;
+        }
+    }
+    if (has_uid && !has_gid) gid = uid;
+    g_ruid = g_euid = g_suid = uid;
+    g_rgid = g_egid = g_sgid = gid;
+    if (uid == 0) {
+        g_ngroups = 1;
+        g_groups[0] = gid;
+    } else if (gid == 1000U) {
+        g_ngroups = 2;
+        g_groups[0] = 1000U;
+        g_groups[1] = 27U;
+    } else {
+        g_ngroups = 1;
+        g_groups[0] = gid;
+    }
+}
+
 uint64_t ld_static_bootstrap(uint64_t *sp) {
     uint64_t argc = sp[0];
     char **envp = (char **)(sp + 1 + argc + 1);
@@ -1679,6 +1868,7 @@ uint64_t ld_static_bootstrap(uint64_t *sp) {
 
     uint64_t at_phdr = 0, at_phnum = 0, at_entry = 0, at_pagesz = 4096;
     int active = root_is_active(get_root());
+    if (active) init_ids_from_env(envp);
     for (; p[0] != 0; p += 2) {
         switch (p[0]) {
         case 3:  at_phdr   = p[1]; break; /* AT_PHDR */
@@ -1686,10 +1876,10 @@ uint64_t ld_static_bootstrap(uint64_t *sp) {
         case 6:  at_pagesz = p[1]; break; /* AT_PAGESZ */
         case 7:  p[1] = 0;         break; /* AT_BASE = 0 (static binary view) */
         case 9:  at_entry  = p[1]; break; /* AT_ENTRY */
-        case 11: if (active) p[1] = 0; break; /* AT_UID */
-        case 12: if (active) p[1] = 0; break; /* AT_EUID */
-        case 13: if (active) p[1] = 0; break; /* AT_GID */
-        case 14: if (active) p[1] = 0; break; /* AT_EGID */
+        case 11: if (active) p[1] = g_ruid; break; /* AT_UID */
+        case 12: if (active) p[1] = g_euid; break; /* AT_EUID */
+        case 13: if (active) p[1] = g_rgid; break; /* AT_GID */
+        case 14: if (active) p[1] = g_egid; break; /* AT_EGID */
         case 23: if (active) p[1] = 0; break; /* AT_SECURE */
         default: break;
         }

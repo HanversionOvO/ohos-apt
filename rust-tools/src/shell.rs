@@ -17,8 +17,13 @@ const LEGACY_CLI_MARKER: &str = "# apt-ohos CLI PATH";
 const DEFAULT_SHELL_REL: &str = "etc/apt-ohos-default-shell";
 const MANAGED_RC_MARKER: &str = "# apt-ohos managed default";
 
-pub const LINUX_HOME: &str = "/root";
+pub const LINUX_USER: &str = "harmonyos";
+pub const LINUX_UID: u32 = 1000;
+pub const LINUX_GID: u32 = 1000;
+pub const LINUX_HOME: &str = "/home/harmonyos";
 pub const LINUX_PURE_PATH: &str =
+    "/home/harmonyos/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub const LINUX_ROOT_PATH: &str =
     "/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 const SAFE_PASSTHROUGH_VARS: &[&str] = &[
@@ -246,45 +251,186 @@ fn write_if_absent_or_managed(path: &Path, content: &str, mode: u32) -> Result<(
     Ok(())
 }
 
-/// Plan A: Initialize isolated Linux HOME (`/root` -> `<root>/root`) on native hmfs,
+/// Ensure standard non-root Linux user `harmonyos` (1000:1000, in `sudo` group)
+/// exists in `/etc/passwd`, `/etc/group`, `/etc/shadow`, and `/etc/gshadow`,
+/// keeping its login shell synchronized with `get_default_shell(root)`.
+pub fn ensure_linux_user(root: &Path) -> Result<(), String> {
+    let default_shell = get_default_shell(root);
+    let passwd_path = root.join("etc/passwd");
+    if passwd_path.is_file() {
+        let existing = fs::read_to_string(&passwd_path).unwrap_or_default();
+        let entry = format!(
+            "{}:x:{}:{}:HarmonyOS User:{}:{}",
+            LINUX_USER, LINUX_UID, LINUX_GID, LINUX_HOME, default_shell
+        );
+        let mut found = false;
+        let mut lines: Vec<String> = existing
+            .lines()
+            .map(|l| {
+                if l.starts_with(&format!("{}:", LINUX_USER)) {
+                    found = true;
+                    entry.clone()
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        if !found {
+            lines.push(entry);
+        }
+        let mut out = lines.join("\n");
+        out.push('\n');
+        fs::write(&passwd_path, out).map_err(|e| format!("更新 /etc/passwd 失败: {}", e))?;
+        chmod_mode(&passwd_path, 0o644);
+    }
+
+    let group_path = root.join("etc/group");
+    if group_path.is_file() {
+        let existing = fs::read_to_string(&group_path).unwrap_or_default();
+        let mut has_user_group = false;
+        let mut lines: Vec<String> = existing
+            .lines()
+            .map(|l| {
+                if l.starts_with(&format!("{}:", LINUX_USER)) {
+                    has_user_group = true;
+                    return l.to_string();
+                }
+                // Add `harmonyos` to standard desktop/admin supplementary groups
+                for grp in ["sudo:", "adm:", "video:", "plugdev:"] {
+                    if l.starts_with(grp) {
+                        let parts: Vec<&str> = l.split(':').collect();
+                        if parts.len() == 4 {
+                            let members: Vec<&str> = parts[3]
+                                .split(',')
+                                .filter(|m| !m.is_empty())
+                                .collect();
+                            if !members.contains(&LINUX_USER) {
+                                let new_members = if members.is_empty() {
+                                    LINUX_USER.to_string()
+                                } else {
+                                    format!("{},{}", parts[3], LINUX_USER)
+                                };
+                                return format!("{}:{}:{}:{}", parts[0], parts[1], parts[2], new_members);
+                            }
+                        }
+                    }
+                }
+                l.to_string()
+            })
+            .collect();
+        if !has_user_group {
+            lines.push(format!("{}:x:{}:", LINUX_USER, LINUX_GID));
+        }
+        let mut out = lines.join("\n");
+        out.push('\n');
+        fs::write(&group_path, out).map_err(|e| format!("更新 /etc/group 失败: {}", e))?;
+        chmod_mode(&group_path, 0o644);
+    }
+
+    let shadow_path = root.join("etc/shadow");
+    if shadow_path.is_file() {
+        let existing = fs::read_to_string(&shadow_path).unwrap_or_default();
+        if !existing.lines().any(|l| l.starts_with(&format!("{}:", LINUX_USER))) {
+            let mut out = existing;
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!("{}:*:19800:0:99999:7:::\n", LINUX_USER));
+            let _ = fs::write(&shadow_path, out);
+        }
+    }
+
+    let gshadow_path = root.join("etc/gshadow");
+    if gshadow_path.is_file() {
+        let existing = fs::read_to_string(&gshadow_path).unwrap_or_default();
+        if !existing.lines().any(|l| l.starts_with(&format!("{}:", LINUX_USER))) {
+            let mut out = existing;
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!("{}:!::\n", LINUX_USER));
+            let _ = fs::write(&gshadow_path, out);
+        }
+    }
+
+    Ok(())
+}
+
+/// Initialize standard Linux user `harmonyos` (uid=1000, HOME=/home/harmonyos) on native hmfs,
 /// wire symlinks to HarmonyOS host folders (`~/host`, `~/Documents`, `~/Download`, etc.),
-/// install clean Linux shell dotfiles (`.bashrc`, `.profile`, `.zshrc`),
+/// install clean Linux shell dotfiles (`.bashrc`, `.profile`, `.zshrc`) for both `harmonyos` and `root`,
+/// normalize sticky permissions on `/tmp`, `/var/tmp`, `/run/lock`, `/dev/shm`,
 /// and remove obsolete fusion-mode `env.sh` / `apt-ohos-shell`.
 pub fn init_linux_home(root: &Path) -> Result<(), String> {
-    let linux_home = root.join("root");
+    ensure_linux_user(root)?;
+
+    let user_home = root.join("home").join(LINUX_USER);
+    let root_home = root.join("root");
     for sub in [
+        "home/harmonyos/.config",
+        "home/harmonyos/.cache",
+        "home/harmonyos/.local/bin",
+        "home/harmonyos/.local/share/applications",
+        "home/harmonyos/.local/state",
         "root/.config",
         "root/.cache",
         "root/.local/bin",
-        "root/.local/share/applications",
-        "root/.local/state",
         "run/apt-ohos-xdg",
+        "run/lock",
         "etc/profile.d",
         "tmp",
+        "var/tmp",
+        "dev/shm",
     ] {
         fs::create_dir_all(root.join(sub)).map_err(|e| e.to_string())?;
+    }
+
+    // Standard Linux permissions for temp/runtime/home dirs (critical for non-root DAC & D-Bus)
+    chmod_mode(&root.join("home"), 0o755);
+    chmod_mode(&user_home, 0o755);
+    chmod_mode(&root.join("run/apt-ohos-xdg"), 0o700);
+    for sticky in ["tmp", "var/tmp", "run/lock", "dev/shm"] {
+        chmod_mode(&root.join(sticky), 0o1777);
+    }
+
+    // Seed standard Ubuntu /etc/skel files into /home/harmonyos if absent
+    for skel_file in [".bashrc", ".profile", ".bash_logout"] {
+        let dst = user_home.join(skel_file);
+        let src = root.join("etc/skel").join(skel_file);
+        if !dst.is_file() && src.is_file() {
+            let _ = fs::copy(&src, &dst);
+            chmod_mode(&dst, 0o644);
+        }
     }
 
     // Remove obsolete fusion-mode artifacts
     let _ = fs::remove_file(root.join("env.sh"));
     let _ = fs::remove_file(root.join("usr/local/bin/apt-ohos-shell"));
 
-    // Wire convenient symlinks to HarmonyOS host user directories
+    // Wire convenient symlinks to HarmonyOS host user directories into /home/harmonyos
     let host_home = home_dir();
-    ensure_host_symlink(&linux_home.join("host"), &host_home);
+    ensure_host_symlink(&user_home.join("host"), &host_home);
     for folder in ["Desktop", "Documents", "Download", "Pictures"] {
         let target = host_home.join(folder);
         if target.is_dir() {
-            ensure_host_symlink(&linux_home.join(folder), &target);
+            ensure_host_symlink(&user_home.join(folder), &target);
         }
     }
 
-    // /etc/profile.d/apt-ohos.sh ensures even login shells (`bash -l`, `zsh -l`, `sh -l`)
-    // preserve pure Linux FHS paths and essential HarmonyOS-compatible runtime defaults.
+    // /etc/profile.d/apt-ohos.sh works cleanly for both normal user `harmonyos` (uid=1000)
+    // and elevated `sudo -i` / `su -` root shells (uid=0).
     let profile_d = format!(
         r#"# apt-ohos pure Linux ARM64 login environment
 export APT_OHOS_ACTIVE=1
-export HOME="/root"
+if [ "$(id -u 2>/dev/null || echo 1000)" = "0" ]; then
+    export HOME="${{HOME:-/root}}"
+    export USER="${{USER:-root}}"
+    export LOGNAME="${{LOGNAME:-root}}"
+else
+    export HOME="${{HOME:-/home/harmonyos}}"
+    export USER="${{USER:-harmonyos}}"
+    export LOGNAME="${{LOGNAME:-harmonyos}}"
+fi
 export TMPDIR="/tmp"
 export LANG="${{LANG:-C.UTF-8}}"
 export TERMINFO_DIRS="/usr/share/terminfo:/etc/terminfo"
@@ -293,10 +439,10 @@ export SSL_CERT_DIR="/etc/ssl/certs"
 export REQUESTS_CA_BUNDLE="/etc/ssl/certs/ca-certificates.crt"
 export CURL_CA_BUNDLE="/etc/ssl/certs/ca-certificates.crt"
 export NODE_EXTRA_CA_CERTS="/etc/ssl/certs/ca-certificates.crt"
-export XDG_CONFIG_HOME="/root/.config"
-export XDG_CACHE_HOME="/root/.cache"
-export XDG_DATA_HOME="/root/.local/share"
-export XDG_STATE_HOME="/root/.local/state"
+export XDG_CONFIG_HOME="${{HOME}}/.config"
+export XDG_CACHE_HOME="${{HOME}}/.cache"
+export XDG_DATA_HOME="${{HOME}}/.local/share"
+export XDG_STATE_HOME="${{HOME}}/.local/state"
 export XDG_RUNTIME_DIR="/run/apt-ohos-xdg"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/apt-ohos-xdg/bus"
 export DISPLAY="${{DISPLAY:-:1}}"
@@ -307,11 +453,7 @@ export XCURSOR_THEME="${{XCURSOR_THEME:-Adwaita}}"
 export XCURSOR_SIZE="${{XCURSOR_SIZE:-36}}"
 unset GDK_SCALE GDK_DPI_SCALE QT_SCALE_FACTOR 2>/dev/null || true
 export QT_AUTO_SCREEN_SCALE_FACTOR="${{QT_AUTO_SCREEN_SCALE_FACTOR:-1}}"
-case ":$PATH:" in
-    *":/root/.local/bin:"*) ;;
-    *) export PATH="/root/.local/bin:$PATH" ;;
-esac
-for _ao_d in /root/.cargo/bin /root/go/bin /usr/local/go/bin /root/.npm-global/bin; do
+for _ao_d in "${{HOME}}/.local/bin" "${{HOME}}/.cargo/bin" "${{HOME}}/go/bin" /usr/local/go/bin "${{HOME}}/.npm-global/bin"; do
     if [ -d "$_ao_d" ]; then
         case ":$PATH:" in
             *":$_ao_d:"*) ;;
@@ -326,32 +468,19 @@ unset _ao_d
         .map_err(|e| format!("写入 /etc/profile.d/apt-ohos.sh 失败: {}", e))?;
     chmod_mode(&root.join("etc/profile.d/apt-ohos.sh"), 0o644);
 
-    // Default /root/.profile (only written if absent or still managed)
     let dot_profile = format!(
         r#"{marker}
 if [ -n "${{BASH_VERSION:-}}" ] && [ -f "$HOME/.bashrc" ]; then
     . "$HOME/.bashrc"
 fi
-"# ,
+"#,
         marker = MANAGED_RC_MARKER
     );
-    write_if_absent_or_managed(&linux_home.join(".profile"), &dot_profile, 0o644)?;
-
-    // Append/refresh managed apt-ohos block inside /root/.bashrc (works cleanly with stock Ubuntu .bashrc
-    // while preserving any user customizations outside the markers)
-    let bashrc_path = linux_home.join(".bashrc");
-    let bashrc_existing = fs::read_to_string(&bashrc_path).unwrap_or_default();
-    let bashrc_cleaned = strip_rc_block(&bashrc_existing);
     let bashrc_block = format!(
         "\n{begin}\nif [ -f /etc/profile.d/apt-ohos.sh ]; then\n    . /etc/profile.d/apt-ohos.sh\nfi\ncase $- in\n    *i*)\n        PS1='\\[\\033[1;36m\\](apt-ohos)\\[\\033[0m\\] \\[\\033[1;32m\\]\\u@linux\\[\\033[0m\\]:\\[\\033[1;34m\\]\\w\\[\\033[0m\\]\\$ '\n        alias ls='ls --color=auto'\n        alias ll='ls -alF --color=auto'\n        alias la='ls -A --color=auto'\n        alias grep='grep --color=auto'\n        ;;\nesac\n{end}\n",
         begin = RC_BEGIN,
         end = RC_END,
     );
-    fs::write(&bashrc_path, format!("{}{}", bashrc_cleaned, bashrc_block))
-        .map_err(|e| format!("更新 {} 失败: {}", bashrc_path.display(), e))?;
-    chmod_mode(&bashrc_path, 0o644);
-
-    // Default /root/.zshrc (isolated from HarmonyOS ~/.zshrc; active when user installs Linux zsh)
     let dot_zshrc = format!(
         r#"{marker}
 if [ -f /etc/profile.d/apt-ohos.sh ]; then
@@ -376,7 +505,18 @@ compinit -d "$HOME/.cache/zcompdump" 2>/dev/null || true
 "#,
         marker = MANAGED_RC_MARKER
     );
-    write_if_absent_or_managed(&linux_home.join(".zshrc"), &dot_zshrc, 0o644)?;
+
+    // Populate managed shell configs for both `/home/harmonyos` and `/root` (for `sudo -i`)
+    for hdir in [&user_home, &root_home] {
+        write_if_absent_or_managed(&hdir.join(".profile"), &dot_profile, 0o644)?;
+        let bashrc_path = hdir.join(".bashrc");
+        let bashrc_existing = fs::read_to_string(&bashrc_path).unwrap_or_default();
+        let bashrc_cleaned = strip_rc_block(&bashrc_existing);
+        fs::write(&bashrc_path, format!("{}{}", bashrc_cleaned, bashrc_block))
+            .map_err(|e| format!("更新 {} 失败: {}", bashrc_path.display(), e))?;
+        chmod_mode(&bashrc_path, 0o644);
+        write_if_absent_or_managed(&hdir.join(".zshrc"), &dot_zshrc, 0o644)?;
+    }
 
     Ok(())
 }
@@ -458,6 +598,7 @@ pub fn set_default_shell(root: &Path, spec: &str) -> Result<String, String> {
     }
     fs::write(&cfg, format!("{}\n", canon))
         .map_err(|e| format!("保存默认 Shell 配置失败: {}", e))?;
+    let _ = ensure_linux_user(root);
     Ok(canon)
 }
 
@@ -486,12 +627,14 @@ pub fn resolve_linux_shell(
 }
 
 /// Scrub HarmonyOS host env via `env_clear()` and populate a 100% pure Linux ARM64 env.
-/// Original host paths/XDG are saved only in `APT_OHOS_HOST_*` for `ohos-host` & `apt-ohos` bridge.
-pub fn configure_linux_command(
+/// When `as_root == false`, runs as standard user `harmonyos` (uid=1000, HOME=/home/harmonyos).
+/// When `as_root == true`, runs as virtual `root` (uid=0, HOME=/root) for internal APT/dpkg/systemctl tasks.
+pub fn configure_linux_command_as(
     cmd: &mut Command,
     root: &Path,
     bin_dir: &Path,
     shell_path: &str,
+    as_root: bool,
 ) {
     let host_home = home_dir();
     let host_path = env::var("APT_OHOS_HOST_PATH")
@@ -549,11 +692,19 @@ pub fn configure_linux_command(
         cmd.env("APT_OHOS_HOST_USER", v);
     }
 
+    let (uid_s, gid_s, uname, uhome, upath) = if as_root {
+        ("0", "0", "root", "/root", LINUX_ROOT_PATH)
+    } else {
+        ("1000", "1000", LINUX_USER, LINUX_HOME, LINUX_PURE_PATH)
+    };
+
     // Canonical pure Linux ARM64 environment
-    cmd.env("PATH", LINUX_PURE_PATH)
-        .env("HOME", LINUX_HOME)
-        .env("USER", "root")
-        .env("LOGNAME", "root")
+    cmd.env("APT_OHOS_UID", uid_s)
+        .env("APT_OHOS_GID", gid_s)
+        .env("PATH", upath)
+        .env("HOME", uhome)
+        .env("USER", uname)
+        .env("LOGNAME", uname)
         .env("SHELL", shell_path)
         .env("TMPDIR", "/tmp")
         .env("LANG", "C.UTF-8")
@@ -563,10 +714,10 @@ pub fn configure_linux_command(
         .env("REQUESTS_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt")
         .env("CURL_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt")
         .env("NODE_EXTRA_CA_CERTS", "/etc/ssl/certs/ca-certificates.crt")
-        .env("XDG_CONFIG_HOME", "/root/.config")
-        .env("XDG_CACHE_HOME", "/root/.cache")
-        .env("XDG_DATA_HOME", "/root/.local/share")
-        .env("XDG_STATE_HOME", "/root/.local/state")
+        .env("XDG_CONFIG_HOME", format!("{}/.config", uhome))
+        .env("XDG_CACHE_HOME", format!("{}/.cache", uhome))
+        .env("XDG_DATA_HOME", format!("{}/.local/share", uhome))
+        .env("XDG_STATE_HOME", format!("{}/.local/state", uhome))
         .env("XDG_RUNTIME_DIR", "/run/apt-ohos-xdg")
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/apt-ohos-xdg/bus")
         .env("DISPLAY", ":1")
@@ -581,6 +732,24 @@ pub fn configure_linux_command(
     if root.join("rt/bin/virgl_test_server").is_file() {
         cmd.env("GALLIUM_DRIVER", "virpipe");
     }
+}
+
+pub fn configure_linux_command(
+    cmd: &mut Command,
+    root: &Path,
+    bin_dir: &Path,
+    shell_path: &str,
+) {
+    configure_linux_command_as(cmd, root, bin_dir, shell_path, false);
+}
+
+pub fn configure_linux_root_command(
+    cmd: &mut Command,
+    root: &Path,
+    bin_dir: &Path,
+    shell_path: &str,
+) {
+    configure_linux_command_as(cmd, root, bin_dir, shell_path, true);
 }
 
 /// Replace current process with a 100% pure Linux ARM64 shell (bash / zsh / sh).
@@ -603,13 +772,13 @@ pub fn enter_linux_shell(
     configure_linux_command(&mut cmd, root, bin_dir, &canonical_shell);
 
     // If invoked interactively from the HarmonyOS host home directory (fresh Terminal),
-    // land cleanly in Linux HOME (/root, which has ~/Documents ~/Download ~/host symlinks).
+    // land cleanly in Linux HOME (/home/harmonyos, with ~/Documents ~/Download ~/host symlinks).
     // From any other directory (e.g. a project folder), preserve exact PWD!
     if extra_args.is_empty() {
         let host_home = home_dir();
         if let Ok(cwd) = env::current_dir() {
             if cwd == host_home {
-                let linux_home_real = root.join("root");
+                let linux_home_real = root.join("home").join(LINUX_USER);
                 let _ = env::set_current_dir(&linux_home_real);
                 cmd.current_dir(&linux_home_real);
                 cmd.env("PWD", LINUX_HOME);

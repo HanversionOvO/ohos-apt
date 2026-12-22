@@ -720,7 +720,12 @@ static void launch_hap_window(TrackedWindow *w) {
             (char *)"--ps", (char *)"title", w->title[0] ? w->title : (char *)"Linux App",
             NULL
         };
-        syscall(SYS_execve, "/system/bin/aa", argv, environ);
+        /* Raw AArch64 svc #0 execve bypasses glibc FHS hiding of /system */
+        register long x8 __asm__("x8") = 221;
+        register long x0 __asm__("x0") = (long)(uintptr_t)"/system/bin/aa";
+        register long x1 __asm__("x1") = (long)(uintptr_t)argv;
+        register long x2 __asm__("x2") = (long)(uintptr_t)environ;
+        __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
         _exit(127);
     }
 }

@@ -22,11 +22,13 @@ def check_no_sigsys(name, fn, expected_errnos):
         print(f"  [PASS] {name:22s} -> ret={r} errno={e} ({errno.errorcode.get(e, e)})")
     elif expected_errnos == {0} and r >= 0:
         print(f"  [PASS] {name:22s} -> ret={r}")
+    elif r in expected_errnos and r >= 0:
+        print(f"  [PASS] {name:22s} -> ret={r}")
     else:
         raise AssertionError(f"{name} unexpected ret={r} errno={e}")
 
-check_no_sigsys("setfsuid",          lambda: libc.setfsuid(0), {0})
-check_no_sigsys("setfsgid",          lambda: libc.setfsgid(0), {0})
+check_no_sigsys("setfsuid",          lambda: libc.setfsuid(0), {1000})
+check_no_sigsys("setfsgid",          lambda: libc.setfsgid(0), {1000})
 check_no_sigsys("unshare",           lambda: libc.unshare(0x10000000), {errno.ENOSYS})
 check_no_sigsys("setns",             lambda: libc.setns(-1, 0), {errno.ENOSYS})
 check_no_sigsys("mount",             lambda: libc.mount(b"none", b"/tmp", b"tmpfs", 0, 0), {errno.EPERM})
@@ -77,10 +79,10 @@ assert "nameserver" in open("/etc/resolv.conf").read()
 print(f"  [PASS] {'linux-identity':22s} -> /proc virtualized & /system|/data hidden")
 PY
 
-echo "=== [2/6] Multi-package apt install stress test (over HTTPS) ==="
+echo "=== [2/6] Multi-package sudo apt install stress test (over HTTPS) ==="
 grep -q 'URIs: https://' "$ROOT/etc/apt/sources.list.d/ubuntu.sources"
-DEBIAN_FRONTEND=noninteractive apt update
-DEBIAN_FRONTEND=noninteractive apt install -y \
+sudo DEBIAN_FRONTEND=noninteractive apt update
+sudo DEBIAN_FRONTEND=noninteractive apt install -y \
     git vim less htop tmux sqlite3 openssh-client nginx gcc g++ lld busybox-static fzf shfmt
 
 echo "=== [3/6] Functional smoke tests for every installed package ==="
@@ -158,7 +160,8 @@ STATIC_DIR="$(mktemp -d "$ROOT/tmp/ao_static_abi.XXXXXX")"
     busybox uname -a | grep -q 'Linux .* 6\.8\.0-45-generic'
     test "$(busybox cat /proc/sys/kernel/ostype)" = "Linux"
     test ! -e /system/bin/param
-    busybox id | grep -q 'uid=0'
+    busybox id | grep -q 'uid=1000'
+    sudo busybox id | grep -q 'uid=0'
     busybox sh -c 'cd /etc && test "$(pwd)" = "/etc" && /bin/echo BB_OK' | grep -q 'BB_OK'
     printf 'if [ "$a" = "1" ]; then\necho hi\nfi\n' > "$ROOT/tmp/ao_shfmt_check.sh"
     shfmt -i 2 /tmp/ao_shfmt_check.sh | grep -q '  echo hi'
@@ -182,9 +185,10 @@ int main(void) {
     return 0;
 }
 EOF
-    gcc -static st.c -pthread -o st_exec && ./st_exec | grep -q 'ST_OK uid=0 sys=Linux thr=77 hosts=1'
-    strip st_exec && ./st_exec | grep -q 'ST_OK uid=0 sys=Linux thr=77 hosts=1'
-    gcc -static-pie st.c -pthread -o st_pie && ./st_pie | grep -q 'ST_OK uid=0 sys=Linux thr=77 hosts=1'
+    gcc -static st.c -pthread -o st_exec && ./st_exec | grep -q 'ST_OK uid=1000 sys=Linux thr=77 hosts=1'
+    sudo ./st_exec | grep -q 'ST_OK uid=0 sys=Linux thr=77 hosts=1'
+    strip st_exec && ./st_exec | grep -q 'ST_OK uid=1000 sys=Linux thr=77 hosts=1'
+    gcc -static-pie st.c -pthread -o st_pie && ./st_pie | grep -q 'ST_OK uid=1000 sys=Linux thr=77 hosts=1'
 
     # Raw inline-asm svc #0 in dynamic binary (glibc default SIGSYS shield)
     cat > raw_svc.c <<'EOF'
@@ -197,7 +201,7 @@ static long raw_svc(long nr, long a0) {
 }
 int main(void) {
     if (raw_svc(293, 0) != -38 || raw_svc(435, 0) != -38 ||
-        raw_svc(97, 0x10000000) != -38 || raw_svc(151, 0) != 0 || raw_svc(40, 0) != -1)
+        raw_svc(97, 0x10000000) != -38 || raw_svc(151, 0) != 1000 || raw_svc(40, 0) != -1)
         return 1;
     puts("RAW_SVC_OK");
     return 0;
@@ -211,7 +215,7 @@ rm -rf "$STATIC_DIR"
 echo "=== [6/6] P0/P1/P2 seamless integration: smart execve, dlopen auto-sign, dynamic Go, systemctl, hmdfs SSH, SysV SHM ==="
 "$ROOT/bin/bash" -euo pipefail <<'SEAMLESS'
 TDIR="$(mktemp -d /tmp/ao_seamless_test.XXXXXX)"
-trap 'rm -rf "$TDIR" /etc/systemd/system/ao-abi-demo.service' EXIT
+trap 'sudo rm -rf "$TDIR" /etc/systemd/system/ao-abi-demo.service' EXIT
 cd "$TDIR"
 
 # 1. Transparent shebang execve without modifying files
@@ -247,19 +251,24 @@ printf "alpha\nbeta\n" | fzf --filter=bet --history=/tmp/ao_abi_fzf_hist >/dev/n
 test -f /tmp/ao_abi_fzf_hist
 rm -f /tmp/ao_abi_fzf_hist
 
-# 5. sudo, locales, and real user-space systemctl
+# 5. sudo, su, locales, and real user-space systemctl
+test "$(id -u)" = "1000"
+test "$(sudo id -u)" = "0"
+test "$(su -c 'id -u')" = "0"
+test "$(sudo -u harmonyos id -u)" = "1000"
 sudo echo "SUDO_OK" | grep -q 'SUDO_OK'
 LANG=zh_CN.UTF-8 perl -e 'print "ZH_OK\n"' | grep -q 'ZH_OK'
-cat > /etc/systemd/system/ao-abi-demo.service <<'EOF'
+sudo tee /etc/systemd/system/ao-abi-demo.service >/dev/null <<'EOF'
 [Service]
 Type=simple
+User=harmonyos
 WorkingDirectory=/tmp
 ExecStart=/usr/bin/python3 -m http.server 18124 --bind 127.0.0.1
 EOF
-systemctl start ao-abi-demo >/dev/null
+sudo systemctl start ao-abi-demo >/dev/null
 systemctl is-active ao-abi-demo | grep -q '^active$'
 curl -sf http://127.0.0.1:18124/ >/dev/null
-systemctl stop ao-abi-demo >/dev/null
+sudo systemctl stop ao-abi-demo >/dev/null
 
 # 6. Cross-process SysV Shared Memory (IPC_PRIVATE + fork + named key + IPC_STAT + IPC_RMID)
 cat > shm.c <<'EOF'

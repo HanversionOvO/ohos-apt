@@ -8,8 +8,9 @@ use crate::hap::{
 };
 use crate::json::{json_opt_str, json_str, EventEmitter};
 use crate::shell::{
-    clean_host_rc, configure_host_rc, configure_linux_command, get_default_shell, in_linux_env,
-    init_linux_home, is_activated, is_host_rc_configured, list_installed_shells, LINUX_HOME,
+    clean_host_rc, configure_host_rc, configure_linux_command, configure_linux_root_command,
+    get_default_shell, in_linux_env, init_linux_home, is_activated, is_host_rc_configured,
+    list_installed_shells, LINUX_HOME, LINUX_USER,
 };
 use std::env;
 use std::fs;
@@ -441,7 +442,7 @@ fn run_systemctl(root: &Path, action: &str, unit: &str, emitter: &EventEmitter) 
     let bin_dir = default_engine_bin_dir();
     let shell_path = get_default_shell(root);
     let mut cmd = Command::new(&sctl);
-    configure_linux_command(&mut cmd, root, &bin_dir, &shell_path);
+    configure_linux_root_command(&mut cmd, root, &bin_dir, &shell_path);
     cmd.args([action, unit]);
     run_streamed(&mut cmd, emitter, "systemctl")
 }
@@ -496,13 +497,13 @@ pub fn install_gui_stack(
 
     emitter.log("正在更新 APT 软件源索引 (apt-get update)...");
     let mut upd = Command::new(&apt_get);
-    configure_linux_command(&mut upd, root, &bin_dir, &shell_path);
+    configure_linux_root_command(&mut upd, root, &bin_dir, &shell_path);
     upd.arg("update").env("DEBIAN_FRONTEND", "noninteractive");
     run_streamed(&mut upd, emitter, "apt-get")?;
 
     emitter.log("正在安装 X11 / Openbox / Mesa virgl GPU / 中文字体组件...");
     let mut inst = Command::new(&apt_get);
-    configure_linux_command(&mut inst, root, &bin_dir, &shell_path);
+    configure_linux_root_command(&mut inst, root, &bin_dir, &shell_path);
     inst.args(["install", "-y", "--no-install-recommends"])
         .args(GUI_APT_PACKAGES)
         .env("DEBIAN_FRONTEND", "noninteractive");
@@ -512,7 +513,7 @@ pub fn install_gui_stack(
     let post_dpkg = root.join("usr/libexec/apt-ohos-post-dpkg");
     if post_dpkg.is_file() {
         let mut pd = Command::new(&post_dpkg);
-        configure_linux_command(&mut pd, root, &bin_dir, &shell_path);
+        configure_linux_root_command(&mut pd, root, &bin_dir, &shell_path);
         let _ = run_streamed(&mut pd, emitter, "post-dpkg");
     }
 
@@ -750,6 +751,7 @@ pub fn install_full(cfg: &InstallConfig, emitter: &EventEmitter) -> Result<(), S
         "usr/sbin/policy-rc.d",
         "usr/bin/systemctl",
         "usr/local/bin/sudo",
+        "usr/local/bin/su",
         "usr/local/bin/apt-ohos",
         "usr/local/bin/ohos-host",
         "usr/libexec/apt-ohos-post-dpkg",
@@ -839,11 +841,14 @@ pub fn install_full(cfg: &InstallConfig, emitter: &EventEmitter) -> Result<(), S
     emitter.step(5, total_steps, "ldconfig", "生成 ld.so.cache 并锁定核心补丁包", "running");
     emitter.progress(66, "运行 ldconfig & dpkg --set-selections...");
     let mut ld_cmd = Command::new(root.join("rt/sbin/ldconfig"));
+    ld_cmd.env("APT_OHOS_UID", "0").env("APT_OHOS_GID", "0");
     run_streamed(&mut ld_cmd, emitter, "ldconfig")?;
 
     let mut hold_child = Command::new(&dpkg_dst)
         .arg("--set-selections")
         .env("APT_OHOS_ROOT", &root)
+        .env("APT_OHOS_UID", "0")
+        .env("APT_OHOS_GID", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -859,12 +864,12 @@ pub fn install_full(cfg: &InstallConfig, emitter: &EventEmitter) -> Result<(), S
     }
     emitter.step(5, total_steps, "ldconfig", "生成 ld.so.cache 并锁定核心补丁包", "done");
 
-    // Step 6: Initialize isolated Linux HOME (/root) & enable default terminal takeover
-    emitter.step(6, total_steps, "env", "初始化独立 Linux 家目录并激活默认终端接管", "running");
-    emitter.progress(74, "配置独立 /root 家目录、宿主机软链与 ~/.zshrc 接管...");
+    // Step 6: Initialize Linux user `harmonyos` (/home/harmonyos) & enable default terminal takeover
+    emitter.step(6, total_steps, "env", "初始化 Linux 普通用户并激活默认终端接管", "running");
+    emitter.progress(74, "配置普通用户 harmonyos (/home/harmonyos)、宿主机软链与 ~/.zshrc 接管...");
     init_linux_home(&root)?;
     configure_host_rc(&root, &cfg.bin_dir, true, emitter)?;
-    emitter.step(6, total_steps, "env", "初始化独立 Linux 家目录并激活默认终端接管", "done");
+    emitter.step(6, total_steps, "env", "初始化 Linux 普通用户并激活默认终端接管", "done");
 
     // Step 7: Optional GUI + HAP auto-sign/install
     if cfg.with_gui {
@@ -944,6 +949,7 @@ pub fn repair_install(root: &Path, bin_dir: &Path, emitter: &EventEmitter) -> Re
 
     emitter.step(2, 4, "ldconfig", "刷新 ld.so.cache", "running");
     let mut ld = Command::new(root.join("rt/sbin/ldconfig"));
+    ld.env("APT_OHOS_UID", "0").env("APT_OHOS_GID", "0");
     run_streamed(&mut ld, emitter, "ldconfig")?;
     emitter.step(2, 4, "ldconfig", "刷新 ld.so.cache", "done");
 
@@ -952,7 +958,7 @@ pub fn repair_install(root: &Path, bin_dir: &Path, emitter: &EventEmitter) -> Re
     if post.is_file() {
         let shell_path = get_default_shell(root);
         let mut pd = Command::new(&post);
-        configure_linux_command(&mut pd, root, bin_dir, &shell_path);
+        configure_linux_root_command(&mut pd, root, bin_dir, &shell_path);
         run_streamed(&mut pd, emitter, "post-dpkg")?;
     }
     emitter.step(3, 4, "post-dpkg", "检查 glibc 软链与编译器包装", "done");
@@ -1112,7 +1118,7 @@ pub fn print_status_json(root: &Path) {
     let signing_ready = auth.has_devecocli && has_hdc && has_sign;
 
     println!(
-        "{{\"installed\":{},\"root\":{},\"ubuntuVersion\":{},\"packageCount\":{},\"diskUsageMb\":{},\"mirror\":{},\"envConfigured\":{},\"activated\":{},\"inLinuxEnv\":{},\"linuxShell\":{},\"linuxHome\":{},\"installedShells\":[{}],\"guiPackagesInstalled\":{},\"gpuBridgeInstalled\":{},\"gpuServiceActive\":{},\"guiServiceActive\":{},\"virglSocketReady\":{},\"x11SocketReady\":{},\"hapInstalled\":{},\"hasBrew\":{},\"hasDevecocli\":{},\"hasHdc\":{},\"hasHapSignTool\":{},\"signingToolsReady\":{},\"huaweiLoggedIn\":{},\"huaweiUser\":{},\"hdcTarget\":{},\"hdcDetectedPort\":{},\"hdcUnauthorizedTarget\":{},\"hdcKeyDesync\":{},\"optWritable\":{}}}",
+        "{{\"installed\":{},\"root\":{},\"ubuntuVersion\":{},\"packageCount\":{},\"diskUsageMb\":{},\"mirror\":{},\"envConfigured\":{},\"activated\":{},\"inLinuxEnv\":{},\"linuxUser\":{},\"linuxShell\":{},\"linuxHome\":{},\"installedShells\":[{}],\"guiPackagesInstalled\":{},\"gpuBridgeInstalled\":{},\"gpuServiceActive\":{},\"guiServiceActive\":{},\"virglSocketReady\":{},\"x11SocketReady\":{},\"hapInstalled\":{},\"hasBrew\":{},\"hasDevecocli\":{},\"hasHdc\":{},\"hasHapSignTool\":{},\"signingToolsReady\":{},\"huaweiLoggedIn\":{},\"huaweiUser\":{},\"hdcTarget\":{},\"hdcDetectedPort\":{},\"hdcUnauthorizedTarget\":{},\"hdcKeyDesync\":{},\"optWritable\":{}}}",
         installed,
         json_str(&root.to_string_lossy()),
         json_opt_str(&ubuntu_ver),
@@ -1122,6 +1128,7 @@ pub fn print_status_json(root: &Path) {
         env_cfg,
         activated,
         in_linux,
+        json_str(LINUX_USER),
         json_str(&linux_shell),
         json_str(LINUX_HOME),
         installed_shells_json,

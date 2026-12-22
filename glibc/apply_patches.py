@@ -210,6 +210,9 @@ def apply_path_translation_patches(src: Path) -> None:
         p,
         "  return SYSCALL_CANCEL (openat, AT_FDCWD, file, oflag | O_LARGEFILE,\n\t\t\t mode);",
         """  APT_OHOS_TR (file, _ao_file);
+  if (((oflag & 3) != 0 || (oflag & (O_CREAT | O_TRUNC)) != 0)
+      && __apt_ohos_deny_write (AT_FDCWD, file, (oflag & O_CREAT) ? 2 : 0))
+    return INLINE_SYSCALL_ERROR_RETURN_VALUE (EACCES);
   int _ao_fd = SYSCALL_CANCEL (openat, AT_FDCWD, file, oflag | O_LARGEFILE,
 \t\t\t       mode);
   unsigned int _ao_smode = 0644;
@@ -229,6 +232,9 @@ def apply_path_translation_patches(src: Path) -> None:
         p,
         "  return SYSCALL_CANCEL (openat, fd, file, oflag | O_LARGEFILE, mode);",
         """  APT_OHOS_TR (file, _ao_file);
+  if (((oflag & 3) != 0 || (oflag & (O_CREAT | O_TRUNC)) != 0)
+      && __apt_ohos_deny_write (fd, file, (oflag & O_CREAT) ? 2 : 0))
+    return INLINE_SYSCALL_ERROR_RETURN_VALUE (EACCES);
   int _ao_fd = SYSCALL_CANCEL (openat, fd, file, oflag | O_LARGEFILE, mode);
   unsigned int _ao_smode = 0644;
   if (_ao_fd < 0 && (errno == EPERM || errno == ETXTBSY)
@@ -246,6 +252,9 @@ def apply_path_translation_patches(src: Path) -> None:
         p,
         "  return INLINE_SYSCALL_CALL (openat, AT_FDCWD, file, oflag | O_LARGEFILE,\n\t\t\t      mode);",
         """  APT_OHOS_TR (file, _ao_file);
+  if (((oflag & 3) != 0 || (oflag & (O_CREAT | O_TRUNC)) != 0)
+      && __apt_ohos_deny_write (AT_FDCWD, file, (oflag & O_CREAT) ? 2 : 0))
+    return INLINE_SYSCALL_ERROR_RETURN_VALUE (EACCES);
   int _ao_fd = INLINE_SYSCALL_CALL (openat, AT_FDCWD, file, oflag | O_LARGEFILE,
 \t\t\t\t    mode);
   unsigned int _ao_smode = 0644;
@@ -265,6 +274,9 @@ def apply_path_translation_patches(src: Path) -> None:
         p,
         "  return INLINE_SYSCALL_CALL (openat, fd, file, oflag | O_LARGEFILE,\n\t\t\t      mode);",
         """  APT_OHOS_TR (file, _ao_file);
+  if (((oflag & 3) != 0 || (oflag & (O_CREAT | O_TRUNC)) != 0)
+      && __apt_ohos_deny_write (fd, file, (oflag & O_CREAT) ? 2 : 0))
+    return INLINE_SYSCALL_ERROR_RETURN_VALUE (EACCES);
   int _ao_fd = INLINE_SYSCALL_CALL (openat, fd, file, oflag | O_LARGEFILE, mode);
   unsigned int _ao_smode = 0644;
   if (_ao_fd < 0 && (errno == EPERM || errno == ETXTBSY)
@@ -303,7 +315,7 @@ def apply_path_translation_patches(src: Path) -> None:
     replace_exact(
         p,
         "  return INTERNAL_SYSCALL_ERROR_P (r)\n\t ? INLINE_SYSCALL_ERROR_RETURN_VALUE (-r)\n\t : 0;",
-        "  if (INTERNAL_SYSCALL_ERROR_P (r))\n    return INLINE_SYSCALL_ERROR_RETURN_VALUE (-r);\n  if (buf != NULL)\n    {\n      uint32_t _ao_ogid = buf->st_gid;\n      __apt_ohos_fix_stat_mode (file, _ao_ogid, &buf->st_mode);\n      __apt_ohos_fix_stat_ids (&buf->st_uid, &buf->st_gid);\n    }\n  return 0;",
+        "  if (INTERNAL_SYSCALL_ERROR_P (r))\n    return INLINE_SYSCALL_ERROR_RETURN_VALUE (-r);\n  if (buf != NULL)\n    {\n      uint32_t _ao_ogid = buf->st_gid;\n      __apt_ohos_fix_stat_mode (file, _ao_ogid, &buf->st_mode);\n      __apt_ohos_fix_stat_ids_at (fd, file, &buf->st_uid, &buf->st_gid);\n    }\n  return 0;",
     )
 
     # fstat64.c
@@ -312,7 +324,7 @@ def apply_path_translation_patches(src: Path) -> None:
     replace_exact(
         p,
         "  return INLINE_SYSCALL_CALL (fstat, fd, buf);",
-        "  int _ao_r = INLINE_SYSCALL_CALL (fstat, fd, buf);\n  if (_ao_r == 0 && buf != NULL)\n    {\n      uint32_t _ao_ogid = buf->st_gid;\n      __apt_ohos_fix_fstat_mode (fd, _ao_ogid, &buf->st_mode);\n      __apt_ohos_fix_stat_ids (&buf->st_uid, &buf->st_gid);\n    }\n  return _ao_r;",
+        "  int _ao_r = INLINE_SYSCALL_CALL (fstat, fd, buf);\n  if (_ao_r == 0 && buf != NULL)\n    {\n      uint32_t _ao_ogid = buf->st_gid;\n      __apt_ohos_fix_fstat_mode (fd, _ao_ogid, &buf->st_mode);\n      __apt_ohos_fix_fstat_ids (fd, &buf->st_uid, &buf->st_gid);\n    }\n  return _ao_r;",
     )
 
     # fxstatat64.c (also included by dl-fxstatat64.c!)
@@ -333,7 +345,7 @@ def apply_path_translation_patches(src: Path) -> None:
         {
           uint32_t _ao_ogid = st->st_gid;
           __apt_ohos_fix_stat_mode (file, _ao_ogid, &st->st_mode);
-          __apt_ohos_fix_stat_ids (&st->st_uid, &st->st_gid);
+          __apt_ohos_fix_stat_ids_at (fd, file, &st->st_uid, &st->st_gid);
         }
       return _ao_r;
     }""",
@@ -357,7 +369,7 @@ def apply_path_translation_patches(src: Path) -> None:
         {
           uint32_t _ao_ogid = buf->st_gid;
           __apt_ohos_fix_stat_mode (name, _ao_ogid, &buf->st_mode);
-          __apt_ohos_fix_stat_ids (&buf->st_uid, &buf->st_gid);
+          __apt_ohos_fix_stat_ids_at (AT_FDCWD, name, &buf->st_uid, &buf->st_gid);
         }
       return _ao_r;
     }""",
@@ -382,7 +394,7 @@ def apply_path_translation_patches(src: Path) -> None:
         {
           uint32_t _ao_ogid = buf->st_gid;
           __apt_ohos_fix_stat_mode (name, _ao_ogid, &buf->st_mode);
-          __apt_ohos_fix_stat_ids (&buf->st_uid, &buf->st_gid);
+          __apt_ohos_fix_stat_ids_at (AT_FDCWD, name, &buf->st_uid, &buf->st_gid);
         }
       return _ao_r;
     }""",
@@ -401,7 +413,7 @@ def apply_path_translation_patches(src: Path) -> None:
         {
           uint32_t _ao_ogid = buf->st_gid;
           __apt_ohos_fix_fstat_mode (fd, _ao_ogid, &buf->st_mode);
-          __apt_ohos_fix_stat_ids (&buf->st_uid, &buf->st_gid);
+          __apt_ohos_fix_fstat_ids (fd, &buf->st_uid, &buf->st_gid);
         }
       return _ao_r;
     }""",
@@ -413,25 +425,25 @@ def apply_path_translation_patches(src: Path) -> None:
     replace_exact(
         p,
         "  int ret = INLINE_SYSCALL_CALL (statx, fd, path, flags, mask, buf);",
-        "  path = __apt_ohos_clamp_root_dotdot (fd, path);\n  APT_OHOS_TR (path, _ao_path);\n  int ret = INLINE_SYSCALL_CALL (statx, fd, path, flags, mask, buf);\n  if (ret == 0 && buf != NULL)\n    {\n      uint32_t _ao_ogid = buf->stx_gid;\n      __apt_ohos_fix_stat_mode_u16 (path, _ao_ogid, &buf->stx_mode);\n      __apt_ohos_fix_stat_ids (&buf->stx_uid, &buf->stx_gid);\n    }",
+        "  path = __apt_ohos_clamp_root_dotdot (fd, path);\n  APT_OHOS_TR (path, _ao_path);\n  int ret = INLINE_SYSCALL_CALL (statx, fd, path, flags, mask, buf);\n  if (ret == 0 && buf != NULL)\n    {\n      uint32_t _ao_ogid = buf->stx_gid;\n      __apt_ohos_fix_stat_mode_u16 (path, _ao_ogid, &buf->stx_mode);\n      __apt_ohos_fix_stat_ids_at (fd, path, &buf->stx_uid, &buf->stx_gid);\n    }",
     )
 
     # access.c
     p = linux_dir / "access.c"
-    inject_include(p)
+    inject_include(p, "#include <errno.h>\n#include <apt_ohos_path.h>\n")
     replace_exact(
         p,
         "__access (const char *file, int type)\n{",
-        "__access (const char *file, int type)\n{\n  APT_OHOS_TR (file, _ao_file);",
+        "__access (const char *file, int type)\n{\n  APT_OHOS_TR (file, _ao_file);\n  if ((type & W_OK) != 0 && __apt_ohos_deny_write (AT_FDCWD, file, 0))\n    return INLINE_SYSCALL_ERROR_RETURN_VALUE (EACCES);",
     )
 
     # faccessat.c
     p = linux_dir / "faccessat.c"
-    inject_include(p)
+    inject_include(p, "#include <errno.h>\n#include <apt_ohos_path.h>\n")
     replace_exact(
         p,
         "__faccessat (int fd, const char *file, int mode, int flag)\n{",
-        "__faccessat (int fd, const char *file, int mode, int flag)\n{\n  APT_OHOS_TR (file, _ao_file);",
+        "__faccessat (int fd, const char *file, int mode, int flag)\n{\n  APT_OHOS_TR (file, _ao_file);\n  if ((mode & W_OK) != 0 && __apt_ohos_deny_write (fd, file, 0))\n    return INLINE_SYSCALL_ERROR_RETURN_VALUE (EACCES);",
     )
 
     # chmod.c
@@ -445,29 +457,29 @@ def apply_path_translation_patches(src: Path) -> None:
 
     # mkdir.c
     p = linux_dir / "mkdir.c"
-    inject_include(p)
+    inject_include(p, "#include <errno.h>\n#include <apt_ohos_path.h>\n")
     replace_exact(
         p,
         "__mkdir (const char *path, mode_t mode)\n{",
-        "__mkdir (const char *path, mode_t mode)\n{\n  APT_OHOS_TR (path, _ao_path);",
+        "__mkdir (const char *path, mode_t mode)\n{\n  APT_OHOS_TR (path, _ao_path);\n  if (__apt_ohos_deny_write (AT_FDCWD, path, 1))\n    return INLINE_SYSCALL_ERROR_RETURN_VALUE (EACCES);",
     )
 
     # rmdir.c
     p = linux_dir / "rmdir.c"
-    inject_include(p)
+    inject_include(p, "#include <errno.h>\n#include <apt_ohos_path.h>\n")
     replace_exact(
         p,
         "__rmdir (const char *path)\n{",
-        "__rmdir (const char *path)\n{\n  APT_OHOS_TR (path, _ao_path);",
+        "__rmdir (const char *path)\n{\n  APT_OHOS_TR (path, _ao_path);\n  if (__apt_ohos_deny_write (AT_FDCWD, path, 1))\n    return INLINE_SYSCALL_ERROR_RETURN_VALUE (EACCES);",
     )
 
     # unlink.c
     p = linux_dir / "unlink.c"
-    inject_include(p)
+    inject_include(p, "#include <errno.h>\n#include <apt_ohos_path.h>\n")
     replace_exact(
         p,
         "__unlink (const char *name)\n{",
-        "__unlink (const char *name)\n{\n  APT_OHOS_TR (name, _ao_name);",
+        "__unlink (const char *name)\n{\n  APT_OHOS_TR (name, _ao_name);\n  if (__apt_ohos_deny_write (AT_FDCWD, name, 1))\n    return INLINE_SYSCALL_ERROR_RETURN_VALUE (EACCES);",
     )
 
     # link.c
@@ -516,27 +528,27 @@ def apply_path_translation_patches(src: Path) -> None:
 
     # rename.c, renameat.c, renameat2.c
     p = linux_dir / "rename.c"
-    inject_include(p)
+    inject_include(p, "#include <errno.h>\n#include <fcntl.h>\n#include <apt_ohos_path.h>\n")
     replace_exact(
         p,
         "rename (const char *old, const char *new)\n{",
-        "rename (const char *old, const char *new)\n{\n  APT_OHOS_TR (old, _ao_old);\n  APT_OHOS_TR (new, _ao_new);",
+        "rename (const char *old, const char *new)\n{\n  APT_OHOS_TR (old, _ao_old);\n  APT_OHOS_TR (new, _ao_new);\n  if (__apt_ohos_deny_write (AT_FDCWD, old, 1) || __apt_ohos_deny_write (AT_FDCWD, new, 1))\n    return INLINE_SYSCALL_ERROR_RETURN_VALUE (EACCES);",
     )
 
     p = linux_dir / "renameat.c"
-    inject_include(p)
+    inject_include(p, "#include <errno.h>\n#include <apt_ohos_path.h>\n")
     replace_exact(
         p,
         "__renameat (int oldfd, const char *old, int newfd, const char *new)\n{",
-        "__renameat (int oldfd, const char *old, int newfd, const char *new)\n{\n  APT_OHOS_TR (old, _ao_old);\n  APT_OHOS_TR (new, _ao_new);",
+        "__renameat (int oldfd, const char *old, int newfd, const char *new)\n{\n  APT_OHOS_TR (old, _ao_old);\n  APT_OHOS_TR (new, _ao_new);\n  if (__apt_ohos_deny_write (oldfd, old, 1) || __apt_ohos_deny_write (newfd, new, 1))\n    return INLINE_SYSCALL_ERROR_RETURN_VALUE (EACCES);",
     )
 
     p = linux_dir / "renameat2.c"
-    inject_include(p)
+    inject_include(p, "#include <errno.h>\n#include <apt_ohos_path.h>\n")
     replace_exact(
         p,
         "__renameat2 (int oldfd, const char *old, int newfd, const char *new,\n           unsigned int flags)\n{",
-        "__renameat2 (int oldfd, const char *old, int newfd, const char *new,\n           unsigned int flags)\n{\n  APT_OHOS_TR (old, _ao_old);\n  APT_OHOS_TR (new, _ao_new);",
+        "__renameat2 (int oldfd, const char *old, int newfd, const char *new,\n           unsigned int flags)\n{\n  APT_OHOS_TR (old, _ao_old);\n  APT_OHOS_TR (new, _ao_new);\n  if (__apt_ohos_deny_write (oldfd, old, 1) || __apt_ohos_deny_write (newfd, new, 1))\n    return INLINE_SYSCALL_ERROR_RETURN_VALUE (EACCES);",
     )
 
     # utimensat.c
@@ -605,7 +617,7 @@ def apply_path_translation_patches(src: Path) -> None:
 #else
   int r = INLINE_SYSCALL_CALL (fchownat, AT_FDCWD, file, owner, group, 0);
 #endif
-  if (r < 0 && errno == EPERM && __apt_ohos_active (__apt_ohos_get_root ()))
+  if (r < 0 && errno == EPERM && __apt_ohos_allow_chown_eperm (owner, group))
     return 0;
   return r;
 }""",
@@ -633,7 +645,7 @@ def apply_path_translation_patches(src: Path) -> None:
   int r = INLINE_SYSCALL_CALL (fchownat, AT_FDCWD, file, owner, group,
 \t\t\t       AT_SYMLINK_NOFOLLOW);
 #endif
-  if (r < 0 && errno == EPERM && __apt_ohos_active (__apt_ohos_get_root ()))
+  if (r < 0 && errno == EPERM && __apt_ohos_allow_chown_eperm (owner, group))
     return 0;
   return r;
 }""",
@@ -745,7 +757,7 @@ def apply_path_translation_patches(src: Path) -> None:
       && optval != NULL && len != NULL && *len >= 12)
     {
       struct { int32_t pid; uid_t uid; gid_t gid; } *uc = optval;
-      __apt_ohos_fix_stat_ids (&uc->uid, &uc->gid);
+      __apt_ohos_fix_peercred_ids (&uc->uid, &uc->gid);
     }
   return r;
 }""",
@@ -767,7 +779,7 @@ def apply_path_translation_patches(src: Path) -> None:
               && cm->cmsg_len >= CMSG_LEN (12))
             {
               struct { int32_t pid; uid_t uid; gid_t gid; } *uc = (void *) CMSG_DATA (cm);
-              __apt_ohos_fix_stat_ids (&uc->uid, &uc->gid);
+              __apt_ohos_fix_peercred_ids (&uc->uid, &uc->gid);
             }
         }
     }
@@ -1043,7 +1055,8 @@ chroot (const char *path)
 {
   if (__apt_ohos_active (__apt_ohos_get_root ()))
     {
-      /* OHOS: real chroot triggers SIGSYS; path virtualization already handles root. */
+      if (__apt_ohos_ids.euid != 0)
+        return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
       if (path == NULL)
         return INLINE_SYSCALL_ERROR_RETURN_VALUE (EFAULT);
       return 0;
@@ -1064,7 +1077,8 @@ inotify_add_watch (int fd, const char *name, uint32_t mask)
 }
 """
 
-    new_files["mkdirat.c"] = """#include <apt_ohos_path.h>
+    new_files["mkdirat.c"] = """#include <errno.h>
+#include <apt_ohos_path.h>
 #include <sys/stat.h>
 #include <sysdep.h>
 
@@ -1072,12 +1086,15 @@ int
 __mkdirat (int fd, const char *path, mode_t mode)
 {
   APT_OHOS_TR (path, _ao_path);
+  if (__apt_ohos_deny_write (fd, path, 1))
+    return INLINE_SYSCALL_ERROR_RETURN_VALUE (EACCES);
   return INLINE_SYSCALL_CALL (mkdirat, fd, path, mode);
 }
 weak_alias (__mkdirat, mkdirat)
 """
 
-    new_files["unlinkat.c"] = """#include <apt_ohos_path.h>
+    new_files["unlinkat.c"] = """#include <errno.h>
+#include <apt_ohos_path.h>
 #include <unistd.h>
 #include <sysdep.h>
 
@@ -1085,6 +1102,8 @@ int
 __unlinkat (int fd, const char *name, int flag)
 {
   APT_OHOS_TR (name, _ao_name);
+  if (__apt_ohos_deny_write (fd, name, 1))
+    return INLINE_SYSCALL_ERROR_RETURN_VALUE (EACCES);
   return INLINE_SYSCALL_CALL (unlinkat, fd, name, flag);
 }
 weak_alias (__unlinkat, unlinkat)
@@ -1142,7 +1161,7 @@ int
 __fchown (int fd, uid_t owner, gid_t group)
 {
   int r = INLINE_SYSCALL_CALL (fchown, fd, owner, group);
-  if (r < 0 && errno == EPERM && __apt_ohos_active (__apt_ohos_get_root ()))
+  if (r < 0 && errno == EPERM && __apt_ohos_allow_chown_eperm (owner, group))
     return 0;
   return r;
 }
@@ -1159,7 +1178,7 @@ __fchownat (int fd, const char *file, uid_t owner, gid_t group, int flag)
 {
   APT_OHOS_TR (file, _ao_file);
   int r = INLINE_SYSCALL_CALL (fchownat, fd, file, owner, group, flag);
-  if (r < 0 && errno == EPERM && __apt_ohos_active (__apt_ohos_get_root ()))
+  if (r < 0 && errno == EPERM && __apt_ohos_allow_chown_eperm (owner, group))
     return 0;
   return r;
 }
@@ -1790,6 +1809,9 @@ PSEUDO_END (syscall)
     )
 
     # 4. Patch setuid/seteuid/setreuid/setresuid/setgid/setegid/setregid/setresgid/setgroups
+    # Default virtual identity is standard Linux user `harmonyos` (1000:1000, groups {1000, 27(sudo)}).
+    # `sudo` / `su` / system tools pass `APT_OHOS_UID=0` (and optional `APT_OHOS_GID=0`) in envp,
+    # parsed once at process startup in `csu/init-first.c` before constructors & main().
     write_text(
         linux_dir / "setuid.c",
         """#include <apt_ohos_path.h>
@@ -1798,10 +1820,10 @@ PSEUDO_END (syscall)
 #include <setxid.h>
 
 struct __apt_ohos_id_state_t __apt_ohos_ids attribute_hidden = {
-  .ruid = 0, .euid = 0, .suid = 0,
-  .rgid = 0, .egid = 0, .sgid = 0,
-  .ngroups = 1,
-  .groups = { 0 },
+  .ruid = 1000, .euid = 1000, .suid = 1000,
+  .rgid = 1000, .egid = 1000, .sgid = 1000,
+  .ngroups = 2,
+  .groups = { 1000, 27 },
 };
 
 int
@@ -1809,10 +1831,20 @@ __setuid (uid_t uid)
 {
   if (__apt_ohos_active (__apt_ohos_get_root ()))
     {
-      __apt_ohos_ids.ruid = uid;
-      __apt_ohos_ids.euid = uid;
-      __apt_ohos_ids.suid = uid;
-      return 0;
+      if (__apt_ohos_ids.euid == 0)
+        {
+          __apt_ohos_ids.ruid = uid;
+          __apt_ohos_ids.euid = uid;
+          __apt_ohos_ids.suid = uid;
+          return 0;
+        }
+      if (uid == __apt_ohos_ids.ruid || uid == __apt_ohos_ids.euid
+          || uid == __apt_ohos_ids.suid)
+        {
+          __apt_ohos_ids.euid = uid;
+          return 0;
+        }
+      return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
     }
   return INLINE_SETXID_SYSCALL (setuid, 1, uid);
 }
@@ -1836,8 +1868,13 @@ seteuid (uid_t uid)
     return INLINE_SYSCALL_ERROR_RETURN_VALUE (EINVAL);
   if (__apt_ohos_active (__apt_ohos_get_root ()))
     {
-      __apt_ohos_ids.euid = uid;
-      return 0;
+      if (__apt_ohos_ids.euid == 0 || uid == __apt_ohos_ids.ruid
+          || uid == __apt_ohos_ids.euid || uid == __apt_ohos_ids.suid)
+        {
+          __apt_ohos_ids.euid = uid;
+          return 0;
+        }
+      return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
     }
   return INLINE_SETXID_SYSCALL (setresuid, 3, -1, uid, -1);
 }
@@ -1857,6 +1894,15 @@ __setreuid (uid_t ruid, uid_t euid)
 {
   if (__apt_ohos_active (__apt_ohos_get_root ()))
     {
+      if (__apt_ohos_ids.euid != 0)
+        {
+          if (ruid != (uid_t) -1 && ruid != __apt_ohos_ids.ruid
+              && ruid != __apt_ohos_ids.euid)
+            return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
+          if (euid != (uid_t) -1 && euid != __apt_ohos_ids.ruid
+              && euid != __apt_ohos_ids.euid && euid != __apt_ohos_ids.suid)
+            return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
+        }
       if (ruid != (uid_t) -1) __apt_ohos_ids.ruid = ruid;
       if (euid != (uid_t) -1) __apt_ohos_ids.euid = euid;
       return 0;
@@ -1881,6 +1927,18 @@ __setresuid (uid_t ruid, uid_t euid, uid_t suid)
 {
   if (__apt_ohos_active (__apt_ohos_get_root ()))
     {
+      if (__apt_ohos_ids.euid != 0)
+        {
+          if (ruid != (uid_t) -1 && ruid != __apt_ohos_ids.ruid
+              && ruid != __apt_ohos_ids.euid && ruid != __apt_ohos_ids.suid)
+            return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
+          if (euid != (uid_t) -1 && euid != __apt_ohos_ids.ruid
+              && euid != __apt_ohos_ids.euid && euid != __apt_ohos_ids.suid)
+            return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
+          if (suid != (uid_t) -1 && suid != __apt_ohos_ids.ruid
+              && suid != __apt_ohos_ids.euid && suid != __apt_ohos_ids.suid)
+            return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
+        }
       if (ruid != (uid_t) -1) __apt_ohos_ids.ruid = ruid;
       if (euid != (uid_t) -1) __apt_ohos_ids.euid = euid;
       if (suid != (uid_t) -1) __apt_ohos_ids.suid = suid;
@@ -1907,10 +1965,20 @@ __setgid (gid_t gid)
 {
   if (__apt_ohos_active (__apt_ohos_get_root ()))
     {
-      __apt_ohos_ids.rgid = gid;
-      __apt_ohos_ids.egid = gid;
-      __apt_ohos_ids.sgid = gid;
-      return 0;
+      if (__apt_ohos_ids.euid == 0)
+        {
+          __apt_ohos_ids.rgid = gid;
+          __apt_ohos_ids.egid = gid;
+          __apt_ohos_ids.sgid = gid;
+          return 0;
+        }
+      if (gid == __apt_ohos_ids.rgid || gid == __apt_ohos_ids.egid
+          || gid == __apt_ohos_ids.sgid)
+        {
+          __apt_ohos_ids.egid = gid;
+          return 0;
+        }
+      return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
     }
   return INLINE_SETXID_SYSCALL (setgid, 1, gid);
 }
@@ -1934,8 +2002,13 @@ setegid (gid_t gid)
     return INLINE_SYSCALL_ERROR_RETURN_VALUE (EINVAL);
   if (__apt_ohos_active (__apt_ohos_get_root ()))
     {
-      __apt_ohos_ids.egid = gid;
-      return 0;
+      if (__apt_ohos_ids.euid == 0 || gid == __apt_ohos_ids.rgid
+          || gid == __apt_ohos_ids.egid || gid == __apt_ohos_ids.sgid)
+        {
+          __apt_ohos_ids.egid = gid;
+          return 0;
+        }
+      return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
     }
   return INLINE_SETXID_SYSCALL (setresgid, 3, -1, gid, -1);
 }
@@ -1955,6 +2028,15 @@ __setregid (gid_t rgid, gid_t egid)
 {
   if (__apt_ohos_active (__apt_ohos_get_root ()))
     {
+      if (__apt_ohos_ids.euid != 0)
+        {
+          if (rgid != (gid_t) -1 && rgid != __apt_ohos_ids.rgid
+              && rgid != __apt_ohos_ids.egid)
+            return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
+          if (egid != (gid_t) -1 && egid != __apt_ohos_ids.rgid
+              && egid != __apt_ohos_ids.egid && egid != __apt_ohos_ids.sgid)
+            return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
+        }
       if (rgid != (gid_t) -1) __apt_ohos_ids.rgid = rgid;
       if (egid != (gid_t) -1) __apt_ohos_ids.egid = egid;
       return 0;
@@ -1979,6 +2061,18 @@ __setresgid (gid_t rgid, gid_t egid, gid_t sgid)
 {
   if (__apt_ohos_active (__apt_ohos_get_root ()))
     {
+      if (__apt_ohos_ids.euid != 0)
+        {
+          if (rgid != (gid_t) -1 && rgid != __apt_ohos_ids.rgid
+              && rgid != __apt_ohos_ids.egid && rgid != __apt_ohos_ids.sgid)
+            return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
+          if (egid != (gid_t) -1 && egid != __apt_ohos_ids.rgid
+              && egid != __apt_ohos_ids.egid && egid != __apt_ohos_ids.sgid)
+            return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
+          if (sgid != (gid_t) -1 && sgid != __apt_ohos_ids.rgid
+              && sgid != __apt_ohos_ids.egid && sgid != __apt_ohos_ids.sgid)
+            return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
+        }
       if (rgid != (gid_t) -1) __apt_ohos_ids.rgid = rgid;
       if (egid != (gid_t) -1) __apt_ohos_ids.egid = egid;
       if (sgid != (gid_t) -1) __apt_ohos_ids.sgid = sgid;
@@ -2006,6 +2100,8 @@ setgroups (size_t n, const gid_t *groups)
 {
   if (__apt_ohos_active (__apt_ohos_get_root ()))
     {
+      if (__apt_ohos_ids.euid != 0)
+        return INLINE_SYSCALL_ERROR_RETURN_VALUE (EPERM);
       size_t cap = sizeof (__apt_ohos_ids.groups) / sizeof (__apt_ohos_ids.groups[0]);
       if (n > cap) n = cap;
       __apt_ohos_ids.ngroups = (int) n;
@@ -2094,6 +2190,74 @@ __apt_ohos_sigsys_handler (int sig, siginfo_t *si, void *uctx)
     }
 }
 
+static int
+__ao_parse_u32 (const char *s, uint32_t *out)
+{
+  if (s == NULL || *s < '0' || *s > '9')
+    return 0;
+  uint32_t v = 0;
+  while (*s >= '0' && *s <= '9')
+    {
+      v = v * 10U + (uint32_t) (*s - '0');
+      s++;
+    }
+  if (*s != '\\0')
+    return 0;
+  *out = v;
+  return 1;
+}
+
+static void
+__apt_ohos_init_ids (char **envp)
+{
+  if (!__apt_ohos_active (__apt_ohos_get_root ()))
+    return;
+  uint32_t uid = 1000U;
+  uint32_t gid = 1000U;
+  int has_uid = 0;
+  int has_gid = 0;
+  if (envp != NULL)
+    {
+      for (size_t i = 0; envp[i] != NULL; i++)
+        {
+          if (__ao_starts_with (envp[i], "APT_OHOS_UID="))
+            {
+              if (__ao_parse_u32 (envp[i] + 13, &uid))
+                has_uid = 1;
+            }
+          else if (__ao_starts_with (envp[i], "APT_OHOS_GID="))
+            {
+              if (__ao_parse_u32 (envp[i] + 13, &gid))
+                has_gid = 1;
+            }
+        }
+    }
+  if (has_uid && !has_gid)
+    gid = uid;
+  __apt_ohos_ids.ruid = uid;
+  __apt_ohos_ids.euid = uid;
+  __apt_ohos_ids.suid = uid;
+  __apt_ohos_ids.rgid = gid;
+  __apt_ohos_ids.egid = gid;
+  __apt_ohos_ids.sgid = gid;
+  if (uid == 0)
+    {
+      __apt_ohos_ids.ngroups = 1;
+      __apt_ohos_ids.groups[0] = gid;
+    }
+  else if (gid == 1000U)
+    {
+      __apt_ohos_ids.ngroups = 2;
+      __apt_ohos_ids.groups[0] = 1000U;
+      __apt_ohos_ids.groups[1] = 27U; /* sudo */
+    }
+  else
+    {
+      __apt_ohos_ids.ngroups = 1;
+      __apt_ohos_ids.groups[0] = gid;
+    }
+}
+
 static void
 __apt_ohos_install_sigsys_shield (void)
 {
@@ -2115,7 +2279,7 @@ __apt_ohos_install_sigsys_shield (void)
     replace_exact(
         init_first,
         "  __init_misc (argc, argv, envp);\n}",
-        "  __init_misc (argc, argv, envp);\n  __apt_ohos_install_sigsys_shield ();\n  __apt_ohos_maybe_rewrite_go_exe ();\n}",
+        "  __init_misc (argc, argv, envp);\n  __apt_ohos_init_ids (envp);\n  __apt_ohos_install_sigsys_shield ();\n  __apt_ohos_maybe_rewrite_go_exe ();\n}",
     )
 
 

@@ -1,21 +1,42 @@
 #!/bin/sh
-# apt-ohos transparent sudo wrapper.
-# Inside apt-ohos, processes already run with virtualized UID/GID 0, so commands
-# copied from standard Linux instructions (`sudo apt install ...`, `sudo -E ...`)
-# work out of the box without needing a setuid root binary.
+# apt-ohos virtual privilege escalation (`sudo`) for HarmonyOS PC.
+# Normal shells run as standard Linux user `harmonyos` (uid=1000, HOME=/home/harmonyos).
+# `sudo` elevates virtual identity via APT_OHOS_UID / APT_OHOS_GID (default 0:0 root)
+# without requiring setuid root or kernel capabilities.
 set -eu
 
+target_user="root"
+target_group=""
+want_login=0
 want_shell=0
+set_home=0
+list_privs=0
+preserve_env=0
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --) shift; break ;;
-        -i|--login|-s|--shell) want_shell=1; shift ;;
-        -E|-H|-n|-S|-k|-K|-b|-P|-v|-A|--preserve-env|--preserve-env=*|--non-interactive|--set-home|--reset-timestamp)
-            shift ;;
-        -u|-g|-p|-C|-c|-D|-h|-r|-t|-U|--user|--group|--prompt|--close-from|--chdir)
+        -i|--login) want_login=1; set_home=1; shift ;;
+        -s|--shell) want_shell=1; shift ;;
+        -H|--set-home) set_home=1; shift ;;
+        -E|--preserve-env|--preserve-env=*) preserve_env=1; shift ;;
+        -l|--list) list_privs=1; shift ;;
+        -u|--user)
+            shift
+            [ "$#" -gt 0 ] && { target_user="$1"; shift; } ;;
+        --user=*) target_user="${1#--user=}"; shift ;;
+        -u?*) target_user="${1#-u}"; shift ;;
+        -g|--group)
+            shift
+            [ "$#" -gt 0 ] && { target_group="$1"; shift; } ;;
+        --group=*) target_group="${1#--group=}"; shift ;;
+        -g?*) target_group="${1#-g}"; shift ;;
+        -p|-C|-c|-D|-h|-r|-t|-U|--prompt|--close-from|--chdir)
             shift
             [ "$#" -gt 0 ] && shift ;;
-        -u*|-g*|-p*|-C*|--user=*|--group=*|--prompt=*|--chdir=*)
+        -p?*|-C?*|-c?*|-D?*|-h?*|-r?*|-t?*|-U?*|--prompt=*|--close-from=*|--chdir=*)
+            shift ;;
+        -n|-S|-k|-K|-b|-P|-v|-A|--non-interactive|--reset-timestamp)
             shift ;;
         -*)
             shift ;;
@@ -27,16 +48,143 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if [ "$#" -eq 0 ]; then
-    if [ "$want_shell" -eq 1 ]; then
-        exec /bin/bash -i
+cur_user="${USER:-$(id -un 2>/dev/null || echo harmonyos)}"
+cur_uid="$(id -u 2>/dev/null || echo 1000)"
+cur_gid="$(id -g 2>/dev/null || echo 1000)"
+
+if [ "$list_privs" -eq 1 ]; then
+    printf 'User %s may run the following commands on localhost:\n' "$cur_user"
+    printf '    (ALL : ALL) NOPASSWD: ALL\n'
+    exit 0
+fi
+
+# Resolve target user in /etc/passwd (supports username or #<uid>)
+pw_name="$target_user"
+pw_uid=""
+pw_gid=""
+pw_home=""
+pw_shell=""
+
+case "$target_user" in
+    \#*)
+        req_uid="${target_user#\#}"
+        pw_line="$(awk -F: -v u="$req_uid" '$3 == u { print; exit }' /etc/passwd 2>/dev/null || true)"
+        if [ -n "$pw_line" ]; then
+            pw_name="$(printf '%s' "$pw_line" | cut -d: -f1)"
+            pw_uid="$(printf '%s' "$pw_line" | cut -d: -f3)"
+            pw_gid="$(printf '%s' "$pw_line" | cut -d: -f4)"
+            pw_home="$(printf '%s' "$pw_line" | cut -d: -f6)"
+            pw_shell="$(printf '%s' "$pw_line" | cut -d: -f7)"
+        else
+            pw_uid="$req_uid"
+            pw_gid="$req_uid"
+            pw_home="/"
+            pw_shell="/bin/sh"
+        fi
+        ;;
+    *)
+        pw_line="$(awk -F: -v n="$target_user" '$1 == n { print; exit }' /etc/passwd 2>/dev/null || true)"
+        if [ -n "$pw_line" ]; then
+            pw_name="$(printf '%s' "$pw_line" | cut -d: -f1)"
+            pw_uid="$(printf '%s' "$pw_line" | cut -d: -f3)"
+            pw_gid="$(printf '%s' "$pw_line" | cut -d: -f4)"
+            pw_home="$(printf '%s' "$pw_line" | cut -d: -f6)"
+            pw_shell="$(printf '%s' "$pw_line" | cut -d: -f7)"
+        elif [ "$target_user" = "root" ]; then
+            pw_name="root"; pw_uid="0"; pw_gid="0"; pw_home="/root"; pw_shell="/bin/bash"
+        else
+            printf 'sudo: unknown user %s\n' "$target_user" >&2
+            exit 1
+        fi
+        ;;
+esac
+
+if [ -n "$target_group" ]; then
+    case "$target_group" in
+        \#*) pw_gid="${target_group#\#}" ;;
+        *)
+            gr_gid="$(awk -F: -v g="$target_group" '$1 == g { print $3; exit }' /etc/group 2>/dev/null || true)"
+            if [ -z "$gr_gid" ]; then
+                printf 'sudo: unknown group %s\n' "$target_group" >&2
+                exit 1
+            fi
+            pw_gid="$gr_gid"
+            ;;
+    esac
+fi
+
+export SUDO_USER="$cur_user"
+export SUDO_UID="$cur_uid"
+export SUDO_GID="$cur_gid"
+export APT_OHOS_UID="$pw_uid"
+export APT_OHOS_GID="$pw_gid"
+
+if [ "$want_login" -eq 1 ] || [ "$set_home" -eq 1 ] || [ "$target_user" != "root" ]; then
+    export USER="$pw_name"
+    export LOGNAME="$pw_name"
+    if [ -n "$pw_home" ] && [ "$preserve_env" -eq 0 -o "$want_login" -eq 1 -o "$set_home" -eq 1 ]; then
+        export HOME="$pw_home"
+        export XDG_CONFIG_HOME="${HOME}/.config"
+        export XDG_CACHE_HOME="${HOME}/.cache"
+        export XDG_DATA_HOME="${HOME}/.local/share"
+        export XDG_STATE_HOME="${HOME}/.local/state"
     fi
-    echo "usage: sudo [options] command [args...]" >&2
+fi
+
+# Ensure sbin directories are on PATH for administrative commands
+for _d in /usr/local/sbin /usr/sbin /sbin; do
+    case ":${PATH:-}:" in
+        *":$_d:"*) ;;
+        *) export PATH="$_d:${PATH:-/usr/bin:/bin}" ;;
+    esac
+done
+unset _d
+
+pick_shell() {
+    if [ "$want_login" -eq 1 ] && [ -n "$pw_shell" ] && [ -x "$pw_shell" ]; then
+        printf '%s' "$pw_shell"
+    elif [ -n "${SHELL:-}" ] && [ -x "${SHELL}" ]; then
+        printf '%s' "$SHELL"
+    elif [ -x /bin/bash ]; then
+        printf '%s' "/bin/bash"
+    else
+        printf '%s' "/bin/sh"
+    fi
+}
+
+if [ "$#" -eq 0 ]; then
+    if [ "$want_login" -eq 1 ]; then
+        sh_bin="$(pick_shell)"
+        [ -d "${HOME:-/root}" ] && cd "${HOME:-/root}"
+        exec "$sh_bin" -l
+    fi
+    if [ "$want_shell" -eq 1 ]; then
+        sh_bin="$(pick_shell)"
+        exec "$sh_bin"
+    fi
+    printf 'usage: sudo [-i|-s|-H|-E|-l] [-u user] [-g group] [command [args...]]\n' >&2
     exit 1
 fi
 
-if [ "$want_shell" -eq 1 ]; then
-    exec /bin/bash -c "$*"
+if [ "$want_login" -eq 1 ] || [ "$want_shell" -eq 1 ]; then
+    sh_bin="$(pick_shell)"
+    [ "$want_login" -eq 1 ] && [ -d "${HOME:-/root}" ] && cd "${HOME:-/root}"
+    if [ "$#" -eq 1 ]; then
+        case "$1" in
+            *[[:space:]\;\&\|\<\>\(\)\$\`\'\"\\]*)
+                if [ "$want_login" -eq 1 ]; then
+                    exec "$sh_bin" -l -c "$1"
+                else
+                    exec "$sh_bin" -c "$1"
+                fi
+                ;;
+        esac
+    fi
+    if [ "$want_login" -eq 1 ]; then
+        exec "$sh_bin" -l -c 'exec "$@"' sudo-login "$@"
+    else
+        exec "$sh_bin" -c 'exec "$@"' sudo-shell "$@"
+    fi
 fi
 
 exec "$@"

@@ -484,15 +484,26 @@ __apt_ohos_fix_stat_mode_u16 (const char *path, uint32_t orig_gid, uint16_t *mod
     *modep &= (uint16_t) ~0077U;
 }
 
-static inline void
-__apt_ohos_fix_fstat_mode (int fd, uint32_t orig_gid, mode_t *modep)
+/* Process-global virtualized UID/GID state (defined in setuid.c) */
+struct __apt_ohos_id_state_t
 {
-  if (fd < 0 || modep == NULL || orig_gid != 1006U || (*modep & 0077U) == 0)
-    return;
-  if (!__apt_ohos_active (__apt_ohos_get_root ()))
-    return;
+  uid_t ruid, euid, suid;
+  gid_t rgid, egid, sgid;
+  int ngroups;
+  gid_t groups[64];
+};
+#if defined (IS_IN) && (IS_IN (libc) || IS_IN (rtld))
+extern struct __apt_ohos_id_state_t __apt_ohos_ids attribute_hidden;
+#endif
+#if defined (IS_IN) && IS_IN (libc)
+extern void __apt_ohos_maybe_rewrite_go_exe (void) attribute_hidden;
+#endif
 
-  /* Format "/proc/self/fd/<fd>" on stack without stdio */
+static inline long
+__ao_readlink_fd (int fd, char *buf, size_t bufsz)
+{
+  if (fd < 0 || bufsz < 2)
+    return -1;
   char fdpath[40];
   static const char pfx[] = "/proc/self/fd/";
   size_t pos = sizeof (pfx) - 1;
@@ -504,34 +515,336 @@ __apt_ohos_fix_fstat_mode (int fd, uint32_t orig_gid, mode_t *modep)
   while (nd > 0) fdpath[pos++] = digits[--nd];
   fdpath[pos] = '\0';
 
-  char lbuf[4096];
   long n = __ao_raw_svc6 (78 /* readlinkat */, -100 /* AT_FDCWD */,
 			  (long) (uintptr_t) fdpath,
-			  (long) (uintptr_t) lbuf, (long) (sizeof (lbuf) - 1),
+			  (long) (uintptr_t) buf, (long) (bufsz - 1),
 			  0, 0);
   if (n > 0)
+    buf[n] = '\0';
+  return n;
+}
+
+static inline void
+__apt_ohos_fix_fstat_mode (int fd, uint32_t orig_gid, mode_t *modep)
+{
+  if (fd < 0 || modep == NULL || orig_gid != 1006U || (*modep & 0077U) == 0)
+    return;
+  if (!__apt_ohos_active (__apt_ohos_get_root ()))
+    return;
+  char lbuf[4096];
+  if (__ao_readlink_fd (fd, lbuf, sizeof (lbuf)) > 0
+      && __ao_is_sensitive_dotdir (lbuf))
+    *modep &= ~(mode_t) 0077U;
+}
+
+/*
+ * Return 1 when a canonical virtual FHS path belongs to the default Linux user
+ * `harmonyos` (uid=1000, gid=1000), and 0 when it belongs to `root` (0:0).
+ */
+static inline int
+__ao_is_user_owned_vpath (const char *vpath)
+{
+  if (vpath == NULL || vpath[0] != '/')
+    return 0;
+  if (__ao_match_pfx (vpath, "/home/harmonyos")
+      || __ao_match_pfx (vpath, "/storage")
+      || __ao_match_pfx (vpath, "/mnt")
+      || __ao_match_pfx (vpath, "/media")
+      || __ao_match_pfx (vpath, "/run/apt-ohos-xdg"))
+    return 1;
+  /* Entries strictly inside world-writable temp/shm/lock dirs belong to user 1000 */
+  if (__ao_match_pfx (vpath, "/tmp") && vpath[4] == '/' && vpath[5] != '\0')
+    return 1;
+  if (__ao_match_pfx (vpath, "/var/tmp") && vpath[8] == '/' && vpath[9] != '\0')
+    return 1;
+  if (__ao_match_pfx (vpath, "/run/lock") && vpath[9] == '/' && vpath[10] != '\0')
+    return 1;
+  if (__ao_match_pfx (vpath, "/dev/shm") && vpath[8] == '/' && vpath[9] != '\0')
+    return 1;
+  return 0;
+}
+
+/*
+ * Resolve (dfd, path) to a canonical virtual FHS path (stripping <root> and
+ * trailing slashes) without touching stdio or heap. Returns NULL for non-path
+ * fds such as pipes or sockets.
+ */
+static inline const char *
+__ao_resolve_vpath (int dfd, const char *path, char *out, size_t outsz)
+{
+  if (outsz < 4)
+    return NULL;
+
+  char absbuf[4096];
+  const char *abs = NULL;
+
+  if (path != NULL && path[0] == '/')
     {
-      lbuf[n] = '\0';
-      if (__ao_is_sensitive_dotdir (lbuf))
-	*modep &= ~(mode_t) 0077U;
+      abs = path;
     }
+  else
+    {
+      char base[4096];
+      long bn = -1;
+      if (dfd == -100 /* AT_FDCWD */)
+	{
+	  bn = __ao_raw_svc6 (17 /* getcwd */, (long) (uintptr_t) base,
+			      (long) sizeof (base), 0, 0, 0, 0);
+	  if (bn > 0)
+	    bn -= 1; /* kernel getcwd includes NUL */
+	}
+      else if (dfd >= 0)
+	{
+	  bn = __ao_readlink_fd (dfd, base, sizeof (base));
+	}
+      if (bn <= 0 || base[0] != '/')
+	return NULL;
+      base[bn] = '\0';
+
+      if (path == NULL || path[0] == '\0'
+	  || (path[0] == '.' && path[1] == '\0'))
+	{
+	  __ao_memcpy (absbuf, base, (size_t) bn + 1);
+	  abs = absbuf;
+	}
+      else if (path[0] == '.' && path[1] == '.'
+	       && (path[2] == '\0' || path[2] == '/'))
+	{
+	  /* Step up one directory from base */
+	  size_t bl = (size_t) bn;
+	  while (bl > 1 && base[bl - 1] == '/')
+	    bl--;
+	  while (bl > 1 && base[bl - 1] != '/')
+	    bl--;
+	  if (bl > 1)
+	    bl--;
+	  base[bl] = '\0';
+	  const char *rest = path + 2;
+	  size_t rsl = __ao_strlen (rest);
+	  if (bl + rsl + 1 < sizeof (absbuf))
+	    {
+	      __ao_memcpy (absbuf, base, bl);
+	      __ao_memcpy (absbuf + bl, rest, rsl + 1);
+	      abs = absbuf;
+	    }
+	  else
+	    return NULL;
+	}
+      else
+	{
+	  size_t bl = (size_t) bn;
+	  while (bl > 1 && base[bl - 1] == '/')
+	    bl--;
+	  const char *rel = path;
+	  if (rel[0] == '.' && rel[1] == '/')
+	    rel += 2;
+	  size_t rl = __ao_strlen (rel);
+	  if (bl + 1 + rl + 1 >= sizeof (absbuf))
+	    return NULL;
+	  __ao_memcpy (absbuf, base, bl);
+	  size_t pos = bl;
+	  if (pos == 0 || absbuf[pos - 1] != '/')
+	    absbuf[pos++] = '/';
+	  __ao_memcpy (absbuf + pos, rel, rl + 1);
+	  abs = absbuf;
+	}
+    }
+
+  const char *root = __apt_ohos_get_root ();
+  size_t rlen = __ao_strlen (root);
+  const char *v = abs;
+  if (__ao_match_pfx (abs, root))
+    {
+      if (abs[rlen] == '\0')
+	{
+	  out[0] = '/';
+	  out[1] = '\0';
+	  return out;
+	}
+      v = abs + rlen;
+    }
+
+  size_t vlen = __ao_strlen (v);
+  while (vlen > 1 && v[vlen - 1] == '/')
+    vlen--;
+  if (vlen + 1 > outsz)
+    return NULL;
+  __ao_memcpy (out, v, vlen);
+  out[vlen] = '\0';
+  return out;
 }
 
 /*
  * Normalize HarmonyOS app/user UIDs (>= 20000000) and expert/file_manager
- * GIDs (1006/1076) reported by stat/fstat/statx to virtual root (0), so
- * ownership-sensitive Linux tools (git safe.directory, ssh, gpg, tmux, vim)
- * see st_uid == geteuid() == 0 without dubious-ownership / bad-owner errors.
+ * GIDs (1006/1076) reported by stat/fstat/statx to authentic Linux ownership:
+ *   - User home (/home/harmonyos), /storage, /tmp/<entry>, /run/apt-ohos-xdg -> 1000:1000
+ *   - System paths (/usr, /etc, /var, /root, /, /tmp, ...)                   -> 0:0
+ *   - Non-filesystem fds (pipes/sockets)                                     -> caller euid:egid
  */
 static inline void
-__apt_ohos_fix_stat_ids (uid_t *uidp, gid_t *gidp)
+__apt_ohos_fix_stat_ids_at (int dfd, const char *path, uid_t *uidp, gid_t *gidp)
+{
+  int fix_u = (uidp != NULL && *uidp >= 20000000U);
+  int fix_g = (gidp != NULL && (*gidp >= 20000000U || *gidp == 1006U || *gidp == 1076U));
+  if (!fix_u && !fix_g)
+    return;
+  if (!__apt_ohos_active (__apt_ohos_get_root ()))
+    return;
+
+  char vbuf[4096];
+  const char *vpath = __ao_resolve_vpath (dfd, path, vbuf, sizeof (vbuf));
+  uid_t target_u;
+  gid_t target_g;
+  if (vpath != NULL)
+    {
+      int is_user = __ao_is_user_owned_vpath (vpath);
+      target_u = is_user ? 1000U : 0U;
+      target_g = is_user ? 1000U : 0U;
+    }
+  else
+    {
+#if defined (IS_IN) && IS_IN (libc)
+      target_u = __apt_ohos_ids.euid;
+      target_g = __apt_ohos_ids.egid;
+#else
+      target_u = 1000U;
+      target_g = 1000U;
+#endif
+    }
+  if (fix_u)
+    *uidp = target_u;
+  if (fix_g)
+    *gidp = target_g;
+}
+
+static inline void
+__apt_ohos_fix_fstat_ids (int fd, uid_t *uidp, gid_t *gidp)
+{
+  __apt_ohos_fix_stat_ids_at (fd, "", uidp, gidp);
+}
+
+static inline void
+__apt_ohos_fix_peercred_ids (uid_t *uidp, gid_t *gidp)
 {
   if (!__apt_ohos_active (__apt_ohos_get_root ()))
     return;
+#if defined (IS_IN) && IS_IN (libc)
   if (uidp != NULL && *uidp >= 20000000U)
-    *uidp = 0;
+    *uidp = __apt_ohos_ids.euid;
   if (gidp != NULL && (*gidp >= 20000000U || *gidp == 1006U || *gidp == 1076U))
-    *gidp = 0;
+    *gidp = __apt_ohos_ids.egid;
+#else
+  if (uidp != NULL && *uidp >= 20000000U)
+    *uidp = 1000U;
+  if (gidp != NULL && (*gidp >= 20000000U || *gidp == 1006U || *gidp == 1076U))
+    *gidp = 1000U;
+#endif
+}
+
+static inline int
+__apt_ohos_allow_chown_eperm (uid_t owner, gid_t group)
+{
+  if (!__apt_ohos_active (__apt_ohos_get_root ()))
+    return 0;
+#if defined (IS_IN) && IS_IN (libc)
+  if (__apt_ohos_ids.euid == 0)
+    return 1;
+  if ((owner == (uid_t) -1 || owner == __apt_ohos_ids.euid)
+      && (group == (gid_t) -1 || group == __apt_ohos_ids.egid))
+    return 1;
+  return 0;
+#else
+  (void) owner;
+  (void) group;
+  return 1;
+#endif
+}
+
+/*
+ * Virtual POSIX write DAC for non-root users (e.g. harmonyos uid=1000):
+ * Since HarmonyOS hmfs stores all rootfs files under the single app UID, enforce
+ * standard Linux write protection on root-owned system paths (/etc, /usr, /var,
+ * /root, /bin, /lib, ...) so non-root `apt update`, `touch /etc/foo`, etc.
+ * properly receive EACCES while `sudo` (virtual euid=0) has full access.
+ *
+ * op_kind:
+ *   0 = open existing for write / access(W_OK) (no create)
+ *   1 = dir mutation (mkdir / unlink / rmdir / rename): check parent dir
+ *   2 = open with O_CREAT (check target if exists, else check parent dir)
+ */
+static inline int
+__apt_ohos_deny_write (int dfd, const char *path, int op_kind)
+{
+#if defined (IS_IN) && IS_IN (libc)
+  if (path == NULL || !__apt_ohos_active (__apt_ohos_get_root ()))
+    return 0;
+  if (__apt_ohos_ids.euid == 0)
+    return 0;
+
+  char vbuf[4096];
+  const char *vpath = __ao_resolve_vpath (dfd, path, vbuf, sizeof (vbuf));
+  if (vpath == NULL)
+    return 0;
+
+  /* Never interfere with /proc, /sys, or non-shm /dev nodes */
+  if (__ao_match_pfx (vpath, "/proc") || __ao_match_pfx (vpath, "/sys")
+      || (__ao_match_pfx (vpath, "/dev") && !__ao_match_pfx (vpath, "/dev/shm")))
+    return 0;
+
+  /* Fast allow for all user-owned paths */
+  if (__ao_is_user_owned_vpath (vpath))
+    return 0;
+
+  if (op_kind != 1)
+    {
+      uint64_t st[16];
+      if (__ao_raw_svc6 (79 /* newfstatat */, dfd, (long) (uintptr_t) path,
+			 (long) (uintptr_t) st, 0, 0, 0) == 0)
+	{
+	  uint32_t mode = *(uint32_t *) ((uint8_t *) st + 16);
+	  uint32_t ftype = mode & 0170000U;
+	  if ((mode & 0002U) != 0 || ftype == 0020000U || ftype == 0010000U
+	      || ftype == 0140000U)
+	    return 0;
+	  return 1;
+	}
+      if (op_kind == 0)
+	return 0; /* let kernel report ENOENT */
+    }
+
+  /* Check parent directory of vpath */
+  size_t vl = __ao_strlen (vpath);
+  while (vl > 1 && vpath[vl - 1] == '/')
+    vl--;
+  while (vl > 1 && vpath[vl - 1] != '/')
+    vl--;
+  if (vl > 1)
+    vl--;
+  char pvbuf[4096];
+  if (vl + 1 > sizeof (pvbuf))
+    return 1;
+  __ao_memcpy (pvbuf, vpath, vl);
+  pvbuf[vl] = '\0';
+  if (__ao_is_user_owned_vpath (pvbuf))
+    return 0;
+  char ptrbuf[4096];
+  const char *ptr = __apt_ohos_translate (pvbuf, ptrbuf, sizeof (ptrbuf));
+  uint64_t pst[16];
+  if (__ao_raw_svc6 (79 /* newfstatat */, -100, (long) (uintptr_t) ptr,
+		     (long) (uintptr_t) pst, 0, 0, 0) == 0)
+    {
+      uint32_t pmode = *(uint32_t *) ((uint8_t *) pst + 16);
+      if ((pmode & 0002U) != 0)
+	return 0;
+      return 1;
+    }
+  return 0;
+#else
+  (void) dfd;
+  (void) path;
+  (void) op_kind;
+  return 0;
+#endif
 }
 
 /*
@@ -1087,21 +1400,12 @@ __apt_ohos_execve_raw (const char *orig_path, char *const argv[], char *const en
   return r;
 }
 
-/* Process-global virtualized UID/GID state (defined in setuid.c, libc only) */
-#ifndef IS_IN_rtld
-struct __apt_ohos_id_state_t
-{
-  uid_t ruid, euid, suid;
-  gid_t rgid, egid, sgid;
-  int ngroups;
-  gid_t groups[64];
-};
-extern struct __apt_ohos_id_state_t __apt_ohos_ids attribute_hidden;
-extern void __apt_ohos_maybe_rewrite_go_exe (void) attribute_hidden;
-
+#if defined (IS_IN) && IS_IN (libc)
 /*
  * On-demand auto-start for apt-ohos-gui / apt-ohos-gpu when any Linux app
  * connects to /tmp/.X11-unix/X1 or /tmp/.virgl_test before the service is up.
+ * Runs systemctl with virtual APT_OHOS_UID=0 (like systemd socket activation),
+ * and apt-ohos-gui.service drops to User=harmonyos (uid=1000).
  */
 static inline int
 __apt_ohos_autostart_service (const char *svc)
@@ -1151,8 +1455,23 @@ __apt_ohos_autostart_service (const char *svc)
       argv[3] = (char *) svc;
       argv[4] = NULL;
       extern char **__environ;
+      char *svc_envp[512];
+      size_t k = 0;
+      if (__environ != NULL)
+	{
+	  for (size_t i = 0; __environ[i] != NULL && k < 508; i++)
+	    {
+	      if (__ao_starts_with (__environ[i], "APT_OHOS_UID=")
+		  || __ao_starts_with (__environ[i], "APT_OHOS_GID="))
+		continue;
+	      svc_envp[k++] = __environ[i];
+	    }
+	}
+      svc_envp[k++] = (char *) "APT_OHOS_UID=0";
+      svc_envp[k++] = (char *) "APT_OHOS_GID=0";
+      svc_envp[k] = NULL;
       __ao_raw_svc6 (221 /* execve */, (long) (uintptr_t) bash_path,
-		     (long) (uintptr_t) argv, (long) (uintptr_t) __environ, 0, 0, 0);
+		     (long) (uintptr_t) argv, (long) (uintptr_t) svc_envp, 0, 0, 0);
       __ao_raw_svc6 (94 /* exit_group */, 127, 0, 0, 0, 0, 0);
       for (;;) {}
     }

@@ -3,5 +3,7 @@ Description=apt-ohos X11 Display Server (Xvnc :1 + Openbox)
 
 [Service]
 Type=simple
+User=harmonyos
+Group=harmonyos
 WorkingDirectory=/tmp
 ExecStart=/usr/libexec/apt-ohos-gui-start

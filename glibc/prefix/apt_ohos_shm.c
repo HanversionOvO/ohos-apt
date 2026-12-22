@@ -712,7 +712,8 @@ __apt_ohos_syscall_c (long int nr, long int a0, long int a1, long int a2,
 	    uint8_t *stx = (uint8_t *) (uintptr_t) a4;
 	    uint32_t ogid = *(uint32_t *) (stx + 24);
 	    __apt_ohos_fix_stat_mode_u16 (p, ogid, (uint16_t *) (stx + 28));
-	    __apt_ohos_fix_stat_ids ((uint32_t *) (stx + 20), (uint32_t *) (stx + 24));
+	    __apt_ohos_fix_stat_ids_at ((int) a0, p,
+					(uint32_t *) (stx + 20), (uint32_t *) (stx + 24));
 	  }
 	return ao_ret (r);
       }
@@ -728,7 +729,8 @@ __apt_ohos_syscall_c (long int nr, long int a0, long int a1, long int a2,
 	    uint8_t *st = (uint8_t *) (uintptr_t) a2;
 	    uint32_t ogid = *(uint32_t *) (st + 28);
 	    __apt_ohos_fix_stat_mode (p, ogid, (mode_t *) (st + 16));
-	    __apt_ohos_fix_stat_ids ((uint32_t *) (st + 24), (uint32_t *) (st + 28));
+	    __apt_ohos_fix_stat_ids_at ((int) a0, p,
+					(uint32_t *) (st + 24), (uint32_t *) (st + 28));
 	  }
 	return ao_ret (r);
       }
@@ -741,7 +743,8 @@ __apt_ohos_syscall_c (long int nr, long int a0, long int a1, long int a2,
 	    uint8_t *st = (uint8_t *) (uintptr_t) a1;
 	    uint32_t ogid = *(uint32_t *) (st + 28);
 	    __apt_ohos_fix_fstat_mode ((int) a0, ogid, (mode_t *) (st + 16));
-	    __apt_ohos_fix_stat_ids ((uint32_t *) (st + 24), (uint32_t *) (st + 28));
+	    __apt_ohos_fix_fstat_ids ((int) a0,
+				      (uint32_t *) (st + 24), (uint32_t *) (st + 28));
 	  }
 	return ao_ret (r);
       }
@@ -750,6 +753,12 @@ __apt_ohos_syscall_c (long int nr, long int a0, long int a1, long int a2,
       {
 	char b1[4096];
 	const char *p = __apt_ohos_translate ((const char *) (uintptr_t) a1, b1, sizeof (b1));
+	if (((a2 & 3) != 0 || (a2 & (O_CREAT | O_TRUNC)) != 0)
+	    && __apt_ohos_deny_write ((int) a0, p, (a2 & O_CREAT) ? 2 : 0))
+	  {
+	    __set_errno (EACCES);
+	    return -1;
+	  }
 	long r = __ao_raw_svc6 (56, a0, (long) (uintptr_t) p, a2, a3, 0, 0);
 	unsigned int smode = 0644;
 	if ((r == -EPERM || r == -ETXTBSY)
@@ -762,12 +771,34 @@ __apt_ohos_syscall_c (long int nr, long int a0, long int a1, long int a2,
 	return ao_ret (r);
       }
 
-    case 437: /* openat2 */
     case 48:  /* faccessat */
     case 439: /* faccessat2 */
+      {
+	char b1[4096];
+	const char *p = __apt_ohos_translate ((const char *) (uintptr_t) a1, b1, sizeof (b1));
+	if ((a2 & 2 /* W_OK */) != 0 && __apt_ohos_deny_write ((int) a0, p, 0))
+	  {
+	    __set_errno (EACCES);
+	    return -1;
+	  }
+	return ao_ret (__ao_raw_svc6 (nr, a0, (long) (uintptr_t) p, a2, a3, a4, a5));
+      }
+
     case 34:  /* mkdirat */
-    case 33:  /* mknodat */
     case 35:  /* unlinkat */
+      {
+	char b1[4096];
+	const char *p = __apt_ohos_translate ((const char *) (uintptr_t) a1, b1, sizeof (b1));
+	if (__apt_ohos_deny_write ((int) a0, p, 1))
+	  {
+	    __set_errno (EACCES);
+	    return -1;
+	  }
+	return ao_ret (__ao_raw_svc6 (nr, a0, (long) (uintptr_t) p, a2, a3, a4, a5));
+      }
+
+    case 437: /* openat2 */
+    case 33:  /* mknodat */
     case 53:  /* fchmodat */
     case 88:  /* utimensat */
     case 281: /* execveat */
@@ -793,7 +824,7 @@ __apt_ohos_syscall_c (long int nr, long int a0, long int a1, long int a2,
 	char b1[4096];
 	const char *p = __apt_ohos_translate ((const char *) (uintptr_t) a1, b1, sizeof (b1));
 	long r = __ao_raw_svc6 (54, a0, (long) (uintptr_t) p, a2, a3, a4, 0);
-	if (r == -EPERM)
+	if (r == -EPERM && __apt_ohos_allow_chown_eperm ((uid_t) a2, (gid_t) a3))
 	  return 0;
 	return ao_ret (r);
       }
@@ -816,6 +847,12 @@ __apt_ohos_syscall_c (long int nr, long int a0, long int a1, long int a2,
 	char b1[4096], b2[4096];
 	const char *p1 = __apt_ohos_translate ((const char *) (uintptr_t) a1, b1, sizeof (b1));
 	const char *p2 = __apt_ohos_translate ((const char *) (uintptr_t) a3, b2, sizeof (b2));
+	if (((nr == 38 || nr == 276) && __apt_ohos_deny_write ((int) a0, p1, 1))
+	    || __apt_ohos_deny_write ((int) a2, p2, 1))
+	  {
+	    __set_errno (EACCES);
+	    return -1;
+	  }
 	return ao_ret (__ao_raw_svc6 (nr, a0, (long) (uintptr_t) p1, a2, (long) (uintptr_t) p2, a4, a5));
       }
 
