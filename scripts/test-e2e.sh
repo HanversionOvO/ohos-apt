@@ -2,20 +2,22 @@
 set -euo pipefail
 
 ROOT="${1:-/opt/apt-ohos}"
-# shellcheck disable=SC1090
-source "$ROOT/env.sh"
+if [ "${APT_OHOS_ACTIVE:-0}" != "1" ]; then
+    exec apt-ohos-engine run --root "$ROOT" -- /bin/bash "$0" "$ROOT"
+fi
 
 echo "=== 1. Core runtime checks ==="
 echo "which apt  : $(command -v apt)"
 echo "which dpkg : $(command -v dpkg)"
 echo "which bash : $(command -v bash)"
-"$ROOT/usr/bin/id"
-"$ROOT/usr/bin/dpkg" --version | head -n 2
-"$ROOT/usr/bin/apt" --version
+echo "HOME       : $HOME"
+id
+dpkg --version | head -n 2
+apt --version
 
 echo "=== 2. Virtualized FHS path check ==="
-"$ROOT/usr/bin/ls" -la /etc/apt/sources.list.d/ubuntu.sources
-"$ROOT/usr/bin/cat" /etc/os-release | head -n 4
+ls -la /etc/apt/sources.list.d/ubuntu.sources
+cat /etc/os-release | head -n 4
 
 echo "=== 3. apt update ==="
 apt update

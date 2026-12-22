@@ -3,18 +3,22 @@ mod deploy;
 mod hap;
 mod json;
 mod patcher;
+mod shell;
 mod update;
 
 use deploy::{
-    configure_shell_env, control_service, install_full, install_gui_stack, print_status_json,
-    repair_install, uninstall_all, write_ubuntu_sources, InstallConfig, DEFAULT_MIRROR,
-    DEFAULT_ROOT,
+    control_service, install_full, install_gui_stack, print_status_json, repair_install,
+    uninstall_all, write_ubuntu_sources, InstallConfig, DEFAULT_MIRROR, DEFAULT_ROOT,
 };
 use hap::{
     connect_hdc_target, home_dir, print_auth_json, print_decrypt_test, reset_hdc_key,
     setup_signing_tools, sign_and_install_hap, uninstall_hap,
 };
 use json::EventEmitter;
+use shell::{
+    activate_env, configure_host_rc, deactivate_env, enter_linux_shell, get_default_shell,
+    host_exec, init_linux_home, is_activated, run_in_linux, set_default_shell,
+};
 use update::{print_check_update_json, self_update, UpdateConfig};
 use std::env;
 use std::path::PathBuf;
@@ -60,6 +64,12 @@ fn usage() {
          Subcommands:\n\
            status [--root <dir>]\n\
            auth-status\n\
+           activate [--root <dir>] [--bin-dir <dir>] [--shell <bash|zsh|sh>] [--no-enter] [--json]\n\
+           deactivate [--root <dir>] [--bin-dir <dir>] [--json]\n\
+           enter [--root <dir>] [--bin-dir <dir>] [--shell <bash|zsh|sh>] [-- <shell-args...>]\n\
+           run [--root <dir>] [--bin-dir <dir>] [--] <cmd...>\n\
+           default-shell [<bash|zsh|sh>] [--root <dir>] [--json]\n\
+           host-exec [--] [cmd...]\n\
            install [--root <dir>] [--mirror <url>] [--dist-dir <dir>] [--release-base <url>]\n\
                    [--cache-dir <dir>] [--bin-dir <dir>] [--with-gui] [--skip-hap] [--force-hap-sign] [--json]\n\
            gui-install [--root <dir>] [--hap <path>] [--dist-dir <dir>] [--release-base <url>]\n\
@@ -126,6 +136,119 @@ fn main() {
         "auth-status" => {
             print_auth_json();
             Ok(())
+        }
+        "activate" => {
+            let mut root = default_root();
+            let mut bin_dir = default_bin_dir();
+            let mut req_shell: Option<String> = None;
+            let mut no_enter = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--root" if i + 1 < rest.len() => { root = PathBuf::from(&rest[i + 1]); i += 2; }
+                    "--bin-dir" if i + 1 < rest.len() => { bin_dir = PathBuf::from(&rest[i + 1]); i += 2; }
+                    "--shell" if i + 1 < rest.len() => { req_shell = Some(rest[i + 1].clone()); i += 2; }
+                    "--no-enter" => { no_enter = true; i += 1; }
+                    "--json" => { i += 1; }
+                    other => { return fail_and_exit(&emitter, &format!("未知参数: {}", other)); }
+                }
+            }
+            activate_env(&root, &bin_dir, req_shell.as_deref(), no_enter, &emitter)
+        }
+        "deactivate" => {
+            let mut root = default_root();
+            let mut bin_dir = default_bin_dir();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--root" if i + 1 < rest.len() => { root = PathBuf::from(&rest[i + 1]); i += 2; }
+                    "--bin-dir" if i + 1 < rest.len() => { bin_dir = PathBuf::from(&rest[i + 1]); i += 2; }
+                    "--json" => { i += 1; }
+                    other => { return fail_and_exit(&emitter, &format!("未知参数: {}", other)); }
+                }
+            }
+            deactivate_env(&root, &bin_dir, &emitter)
+        }
+        "enter" => {
+            let mut root = default_root();
+            let mut bin_dir = default_bin_dir();
+            let mut req_shell: Option<String> = None;
+            let mut extra: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--" => {
+                        extra.extend_from_slice(&rest[i + 1..]);
+                        break;
+                    }
+                    "--root" if i + 1 < rest.len() => { root = PathBuf::from(&rest[i + 1]); i += 2; }
+                    "--bin-dir" if i + 1 < rest.len() => { bin_dir = PathBuf::from(&rest[i + 1]); i += 2; }
+                    "--shell" if i + 1 < rest.len() => { req_shell = Some(rest[i + 1].clone()); i += 2; }
+                    _ => {
+                        extra.extend_from_slice(&rest[i..]);
+                        break;
+                    }
+                }
+            }
+            enter_linux_shell(&root, &bin_dir, req_shell.as_deref(), &extra)
+        }
+        "run" => {
+            let mut root = default_root();
+            let mut bin_dir = default_bin_dir();
+            let mut cmd_args: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--" => {
+                        cmd_args.extend_from_slice(&rest[i + 1..]);
+                        break;
+                    }
+                    "--root" if i + 1 < rest.len() => { root = PathBuf::from(&rest[i + 1]); i += 2; }
+                    "--bin-dir" if i + 1 < rest.len() => { bin_dir = PathBuf::from(&rest[i + 1]); i += 2; }
+                    _ => {
+                        cmd_args.extend_from_slice(&rest[i..]);
+                        break;
+                    }
+                }
+            }
+            run_in_linux(&root, &bin_dir, &cmd_args)
+        }
+        "default-shell" => {
+            let mut root = default_root();
+            let mut target_sh: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--root" if i + 1 < rest.len() => { root = PathBuf::from(&rest[i + 1]); i += 2; }
+                    "--json" => { i += 1; }
+                    s if !s.starts_with('-') && target_sh.is_none() => {
+                        target_sh = Some(s.to_string());
+                        i += 1;
+                    }
+                    _ => { i += 1; }
+                }
+            }
+            match target_sh {
+                Some(sh) => set_default_shell(&root, &sh)
+                    .map(|canon| emitter.done(true, &format!("默认 Linux Shell 已切换为 {}", canon))),
+                None => {
+                    let cur = get_default_shell(&root);
+                    if json_mode {
+                        emitter.done(true, &cur);
+                    } else {
+                        println!("{}", cur);
+                    }
+                    Ok(())
+                }
+            }
+        }
+        "host-exec" => {
+            let cmd_args: Vec<String> = if rest.first().map(|s| s.as_str()) == Some("--") {
+                rest[1..].to_vec()
+            } else {
+                rest.to_vec()
+            };
+            host_exec(&cmd_args)
         }
         "install" => {
             let mut cfg = InstallConfig {
@@ -266,8 +389,11 @@ fn main() {
                     _ => { i += 1; }
                 }
             }
-            configure_shell_env(&root, &bin_dir, &emitter)
-                .map(|_| emitter.done(true, "Shell 环境变量配置已刷新"))
+            init_linux_home(&root).and_then(|_| {
+                let keep_active = is_activated() || !shell::is_host_rc_configured();
+                configure_host_rc(&root, &bin_dir, keep_active, &emitter)
+                    .map(|_| emitter.done(true, "宿主机 Shell 接管配置与独立 Linux 家目录已刷新"))
+            })
         }
         "service" => {
             if rest.len() < 2 {

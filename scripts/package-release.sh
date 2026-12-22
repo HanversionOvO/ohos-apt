@@ -90,7 +90,17 @@ if [[ "$HAVE_RUNTIME_BUILD" -eq 1 ]]; then
 
     tar -C "$STAGE" -czf "$DIST_DIR/apt-ohos-runtime-arm64.tar.gz" .
 elif [[ -f "$DIST_DIR/apt-ohos-runtime-arm64.tar.gz" ]]; then
-    echo "    (Reusing existing $DIST_DIR/apt-ohos-runtime-arm64.tar.gz; missing build dir artifact: $MISSING_RT_REQ)"
+    echo "    (Refreshing rootfs-overlay & available native binaries inside existing $DIST_DIR/apt-ohos-runtime-arm64.tar.gz)"
+    STAGE="$(mktemp -d /tmp/apt-ohos-pkg-XXXXXX)"
+    trap 'rm -rf "$STAGE"' EXIT
+    tar -xzf "$DIST_DIR/apt-ohos-runtime-arm64.tar.gz" -C "$STAGE"
+    rm -rf "$STAGE/rootfs-overlay"
+    mkdir -p "$STAGE/rootfs-overlay"
+    cp -a "$PROJECT_DIR/rootfs-overlay/." "$STAGE/rootfs-overlay/"
+    [[ -f "$CLI_BIN" ]] && cp -f "$CLI_BIN" "$STAGE/bin/apt-ohos-core"
+    [[ -f "$STATIC_RT" ]] && cp -f "$STATIC_RT" "$STAGE/static-rt/ld-static-apt-ohos.so"
+    [[ -f "$WM_BRIDGE" ]] && cp -f "$WM_BRIDGE" "$STAGE/bin/apt-ohos-wm-bridge"
+    tar -C "$STAGE" -czf "$DIST_DIR/apt-ohos-runtime-arm64.tar.gz" .
 else
     echo "ERROR: Missing required artifact: $MISSING_RT_REQ (and no existing $DIST_DIR/apt-ohos-runtime-arm64.tar.gz)" >&2
     exit 1

@@ -1,0 +1,27 @@
+#!/bin/sh
+# Escape hatch from pure Linux ARM64 environment to pristine HarmonyOS host.
+# Usage:
+#   ohos-host                # Enter pristine native HarmonyOS zsh (exit returns to Linux)
+#   ohos-host brew list      # Run a HarmonyOS native command cleanly
+#   ohos-host hdc list targets
+set -eu
+
+_HOST_HOME="${APT_OHOS_HOST_HOME:-/storage/Users/currentUser}"
+_BIN_DIR="${APT_OHOS_BIN_DIR:-}"
+
+if [ -z "$_BIN_DIR" ] || [ ! -x "$_BIN_DIR/apt-ohos-engine" ]; then
+    for _cand in "$_HOST_HOME/.harmonybrew/bin" "$_HOST_HOME/.local/bin"; do
+        if [ -x "$_cand/apt-ohos-engine" ]; then
+            _BIN_DIR="$_cand"
+            break
+        fi
+    done
+fi
+
+if [ -z "$_BIN_DIR" ] || [ ! -x "$_BIN_DIR/apt-ohos-engine" ]; then
+    echo "ERROR: 未找到宿主机 apt-ohos-engine 可执行文件" >&2
+    exit 1
+fi
+
+unset LD_LIBRARY_PATH LD_PRELOAD 2>/dev/null || true
+exec "$_BIN_DIR/apt-ohos-engine" host-exec -- "$@"

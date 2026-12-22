@@ -11,6 +11,11 @@ export interface SystemStatus {
   diskUsageMb: number;
   mirror: string | null;
   envConfigured: boolean;
+  activated: boolean;
+  inLinuxEnv: boolean;
+  linuxShell: string;
+  linuxHome: string;
+  installedShells: string[];
   guiPackagesInstalled: boolean;
   gpuBridgeInstalled: boolean;
   gpuServiceActive: boolean;
@@ -94,7 +99,7 @@ export const MIRROR_PRESETS = [
 ];
 
 export function homeDir(): string {
-  return process.env.HOME || "/storage/Users/currentUser";
+  return process.env.APT_OHOS_HOST_HOME || process.env.HOME || "/storage/Users/currentUser";
 }
 
 export function defaultRoot(): string {
@@ -189,31 +194,9 @@ export function hostEnv(extra?: Record<string, string>): Record<string, string> 
   const merged = Array.from(new Set([...parts, ...cur])).join(":");
   return {
     ...(process.env as Record<string, string>),
+    HOME: h,
     PATH: merged,
     ...(extra ?? {}),
-  };
-}
-
-export function ubuntuEnv(root: string): Record<string, string> {
-  const h = homeDir();
-  const brewPrefix = process.env.HOMEBREW_PREFIX || `${h}/.harmonybrew`;
-  const base = hostEnv();
-  return {
-    ...base,
-    APT_OHOS_ROOT: root,
-    PATH: `${root}/usr/local/sbin:${root}/usr/local/bin:${root}/usr/sbin:${root}/usr/bin:${root}/sbin:${root}/bin:${root}/rt/bin:${base.PATH}`,
-    TMPDIR: `${root}/tmp`,
-    SSL_CERT_FILE: `${root}/etc/ssl/certs/ca-certificates.crt`,
-    SSL_CERT_DIR: `${root}/etc/ssl/certs`,
-    REQUESTS_CA_BUNDLE: `${root}/etc/ssl/certs/ca-certificates.crt`,
-    CURL_CA_BUNDLE: `${root}/etc/ssl/certs/ca-certificates.crt`,
-    NODE_EXTRA_CA_CERTS: `${root}/etc/ssl/certs/ca-certificates.crt`,
-    LANG: "C.UTF-8",
-    TERMINFO_DIRS: `${root}/usr/share/terminfo:${brewPrefix}/share/terminfo`,
-    DISPLAY: process.env.DISPLAY || ":1",
-    XDG_RUNTIME_DIR: "/run/apt-ohos-xdg",
-    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/apt-ohos-xdg/bus",
-    GALLIUM_DRIVER: "virpipe",
   };
 }
 
@@ -237,6 +220,11 @@ export async function queryStatus(root = defaultRoot()): Promise<SystemStatus> {
       diskUsageMb: 0,
       mirror: null,
       envConfigured: false,
+      activated: false,
+      inLinuxEnv: false,
+      linuxShell: "/bin/bash",
+      linuxHome: "/root",
+      installedShells: [],
       guiPackagesInstalled: false,
       gpuBridgeInstalled: false,
       gpuServiceActive: false,

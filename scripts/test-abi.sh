@@ -4,11 +4,12 @@ set -euo pipefail
 # Comprehensive ABI & multi-package regression test for apt-ohos on HarmonyOS PC.
 
 ROOT="${1:-/opt/apt-ohos}"
-# shellcheck disable=SC1090
-source "$ROOT/env.sh"
+if [ "${APT_OHOS_ACTIVE:-0}" != "1" ]; then
+    exec apt-ohos-engine run --root "$ROOT" -- /bin/bash "$0" "$ROOT"
+fi
 
 echo "=== [1/6] glibc SIGSYS-shield ABI verification (via Ubuntu python3 ctypes) ==="
-"$ROOT/usr/bin/python3" - <<'PY'
+python3 - <<'PY'
 import ctypes, errno, os, socket
 
 libc = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -85,7 +86,7 @@ trap 'rm -rf "$TMP_REPO"' EXIT
     echo "hello ohos" > hello.txt
     git add hello.txt
     git commit -q -m "initial commit"
-    git log -1 --oneline
+    git --no-pager log -1 --oneline
 )
 
 vim --version | head -n 2

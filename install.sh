@@ -247,12 +247,14 @@ install_bin "$TMP_DIR/apt-ohos" "$BIN_DIR/apt-ohos"
 ok "已安装: $BIN_DIR/apt-ohos"
 ok "已安装: $BIN_DIR/apt-ohos-engine"
 
-# Ensure BIN_DIR is in ~/.zshrc so `apt-ohos` is globally available right away
+# Ensure BIN_DIR is in ~/.zshrc inside managed markers so `apt-ohos` is available right away
+# (never injects Linux PATH or env.sh into host zsh; full takeover is managed by `apt-ohos activate`)
 ZSHRC="$HOME_DIR/.zshrc"
 if [ ! -f "$ZSHRC" ] || ! grep -Fq "$BIN_DIR" "$ZSHRC" 2>/dev/null; then
     {
-        printf '\n# apt-ohos CLI PATH\n'
-        printf 'case ":$PATH:" in *":%s:"*) ;; *) export PATH="%s:$PATH" ;; esac\n' "$BIN_DIR" "$BIN_DIR"
+        printf '\n# >>> apt-ohos >>>\n'
+        printf 'case ":$PATH:" in\n    *":%s:"*) ;;\n    *) export PATH="%s:$PATH" ;;\nesac\n' "$BIN_DIR" "$BIN_DIR"
+        printf '# <<< apt-ohos <<<\n'
     } >> "$ZSHRC"
     ok "已将 ${BIN_DIR} 写入 ${ZSHRC}"
 fi

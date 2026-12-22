@@ -1,0 +1,50 @@
+#!/bin/sh
+# Bridge from inside the pure Linux ARM64 environment to the host HarmonyOS
+# native `apt-ohos` CLI / Fullscreen TUI binary.
+set -eu
+
+_HOST_HOME="${APT_OHOS_HOST_HOME:-/storage/Users/currentUser}"
+_BIN_DIR="${APT_OHOS_BIN_DIR:-}"
+
+if [ -z "$_BIN_DIR" ] || [ ! -x "$_BIN_DIR/apt-ohos" ]; then
+    for _cand in "$_HOST_HOME/.harmonybrew/bin" "$_HOST_HOME/.local/bin"; do
+        if [ -x "$_cand/apt-ohos" ]; then
+            _BIN_DIR="$_cand"
+            break
+        fi
+    done
+fi
+
+if [ -z "$_BIN_DIR" ] || [ ! -x "$_BIN_DIR/apt-ohos" ]; then
+    echo "ERROR: 未找到宿主机 apt-ohos 可执行文件（已检查 ~/.harmonybrew/bin 与 ~/.local/bin）" >&2
+    exit 1
+fi
+
+export HOME="$_HOST_HOME"
+[ -n "${APT_OHOS_HOST_PATH:-}" ] && export PATH="$APT_OHOS_HOST_PATH"
+if [ -n "${APT_OHOS_HOST_XDG_CONFIG_HOME:-}" ]; then
+    export XDG_CONFIG_HOME="$APT_OHOS_HOST_XDG_CONFIG_HOME"
+else
+    unset XDG_CONFIG_HOME 2>/dev/null || true
+fi
+if [ -n "${APT_OHOS_HOST_XDG_CACHE_HOME:-}" ]; then
+    export XDG_CACHE_HOME="$APT_OHOS_HOST_XDG_CACHE_HOME"
+else
+    unset XDG_CACHE_HOME 2>/dev/null || true
+fi
+if [ -n "${APT_OHOS_HOST_TMPDIR:-}" ]; then
+    export TMPDIR="$APT_OHOS_HOST_TMPDIR"
+else
+    unset TMPDIR 2>/dev/null || true
+fi
+if [ -n "${APT_OHOS_HOST_USER:-}" ]; then
+    export USER="$APT_OHOS_HOST_USER"
+else
+    unset USER 2>/dev/null || true
+fi
+
+unset SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS \
+      TERMINFO_DIRS XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR \
+      DBUS_SESSION_BUS_ADDRESS GALLIUM_DRIVER LD_LIBRARY_PATH LD_PRELOAD 2>/dev/null || true
+
+exec "$_BIN_DIR/apt-ohos" "$@"

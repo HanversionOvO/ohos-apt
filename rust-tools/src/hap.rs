@@ -21,9 +21,12 @@ pub struct AuthStatus {
 }
 
 pub fn home_dir() -> PathBuf {
-    env::var("HOME")
+    env::var("APT_OHOS_HOST_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| env::var("HOME").ok().filter(|s| !s.is_empty()))
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/storage/Users/currentUser"))
+        .unwrap_or_else(|| PathBuf::from("/storage/Users/currentUser"))
 }
 
 fn is_apt_ohos_dir(dir: &str) -> bool {

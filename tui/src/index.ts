@@ -32,7 +32,6 @@ import {
   queryUpdate,
   resetHdcKey,
   runEngineStream,
-  ubuntuEnv,
 } from "./engine";
 
 const VERSION = "1.0.0";
@@ -75,21 +74,29 @@ function parseKeyTokens(raw: string): string[] {
 // ============================================================================
 
 function printCliHelp(): void {
-  console.log(`apt-ohos v${VERSION} — HarmonyOS PC Native Ubuntu 24.04 ARM64 APT & GPU GUI Runtime
+  console.log(`apt-ohos v${VERSION} — HarmonyOS PC Native Linux ARM64 APT & Pure Shell Runtime
 
 用法:
   apt-ohos                     启动全屏交互式 TUI（未安装时进入安装向导，已安装时进入管理控制台）
-  apt-ohos install [选项]      非交互或交互式安装
+  apt-ohos activate [选项]     启用默认终端接管并立即进入纯净 Linux ARM64 环境
+    --shell <bash|zsh|sh>      同时切换默认 Linux Shell
+    --no-enter                 仅写入默认接管配置，不立即进入子 Shell
+  apt-ohos deactivate          停用默认终端接管（新开终端恢复纯净鸿蒙原生环境）
+  apt-ohos enter [选项]        单次进入纯净 Linux ARM64 Shell（不改动默认接管开关）
+  apt-ohos run <命令> [参数]   在纯净 Linux ARM64 环境中执行单条命令后退出
+  apt-ohos default-shell [sh]  查看或切换默认 Linux Shell（bash / zsh / fish / sh）
+  apt-ohos host-shell          进入纯净鸿蒙原生宿主机 Shell（等价于 Linux 内的 ohos-host）
+  apt-ohos install [选项]      非交互或交互式安装（安装后默认激活终端接管）
     --yes                      跳过交互界面直接安装
     --root <dir>               安装路径（默认 /opt/apt-ohos）
-    --mirror <url>             Ubuntu APT 镜像源
-    --with-gui                 同时安装 Linux GUI + Maleoon 916 GPU 与自动签装 HAP（默认不启用）
+    --mirror <url>             APT 镜像源
+    --with-gui                 同时安装 Linux GUI + GPU 与自动签装 HAP（默认不启用）
     --skip-hap                 安装 GUI 但跳过 HAP 签装
     --hdc-target <IP:端口|端口> 指定本机 HDC 无线调试地址（覆盖动态探测，也可设 APT_OHOS_HDC_TARGET）
     --dist-dir <dir>           本地 Release 制品目录
     --release-base <url>       自定义 Release 下载基址
   apt-ohos gui-install         单独安装 Linux GUI + GPU 与自动签装 HAP
-  apt-ohos hdc-connect [地址]  自动动态探测或手动连接本机 HDC 无线调试端口（如 127.0.0.1:34713 或 34713）
+  apt-ohos hdc-connect [地址]  自动动态探测或手动连接本机 HDC 无线调试端口
   apt-ohos hdc-reset-key       备份并重建本机 ~/.harmony/hdckey 密钥（修复 DecryptPwd 鉴权失败）
   apt-ohos setup-signing-tools 一键自动安装缺失的 HAP 签名工具链（HarmonyBrew / hdc / hap-sign-tool / devecocli）
   apt-ohos update [选项]       检查并无损原地更新 apt-ohos、核心运行时与已安装的 HAP
@@ -98,9 +105,8 @@ function printCliHelp(): void {
     --only-hap                 仅更新并重签安装图形容器 HAP
     --skip-hap                 仅更新 CLI 与运行时，跳过 HAP
   apt-ohos status              输出当前环境 JSON 状态
-  apt-ohos repair              重新校验/签名 Rootfs 并刷新环境变量
+  apt-ohos repair              重新校验/签名 Rootfs 并刷新接管配置与独立家目录
   apt-ohos uninstall [选项]    卸载 apt-ohos（--yes 跳过确认，--remove-hap 同时卸载 HAP）
-  apt-ohos shell               直接进入 Ubuntu 24.04 交互终端
   apt-ohos --version           显示版本号
 
 底层工具透传（兼容 dpkg 钩子）:
@@ -156,14 +162,38 @@ async function handleNonInteractive(rawArgv: string[]): Promise<boolean> {
     process.exit(0);
   }
 
-  if (sub === "shell") {
-    const root = defaultRoot();
-    const shellBin = `${root}/usr/local/bin/apt-ohos-shell`;
-    const proc = Bun.spawn([shellBin, ...rest], {
+  if (sub === "shell" || sub === "enter") {
+    const engine = findEngineBinary();
+    const proc = Bun.spawn([engine, "enter", "--bin-dir", defaultBinDir(), ...rest], {
       stdin: "inherit",
       stdout: "inherit",
       stderr: "inherit",
-      env: ubuntuEnv(root),
+      env: hostEnv(),
+    });
+    process.exit(await proc.exited);
+  }
+
+  if (sub === "activate" || sub === "deactivate" || sub === "run" || sub === "default-shell") {
+    const engine = findEngineBinary();
+    const extra = (sub === "activate" || sub === "deactivate" || sub === "run")
+      ? ["--bin-dir", defaultBinDir()]
+      : [];
+    const proc = Bun.spawn([engine, sub, ...extra, ...rest], {
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+      env: hostEnv(),
+    });
+    process.exit(await proc.exited);
+  }
+
+  if (sub === "host-shell" || sub === "host-exec") {
+    const engine = findEngineBinary();
+    const proc = Bun.spawn([engine, "host-exec", "--", ...rest], {
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+      env: hostEnv(),
     });
     process.exit(await proc.exited);
   }
@@ -267,6 +297,7 @@ type Screen =
   | "dashboard"
   | "gui-panel"
   | "mirror-picker"
+  | "shell-picker"
   | "confirm-uninstall";
 
 interface StepItem {
@@ -308,6 +339,7 @@ interface AppState {
   dashCursor: number;
   guiCursor: number;
   mirrorCursor: number;
+  shellCursor: number;
   uninstallRemoveHap: boolean;
   uninstallCursor: number;
   toast: { text: string; tone: "ok" | "warn" | "err" | "info" } | null;
@@ -350,6 +382,7 @@ class FullscreenTui {
       dashCursor: 0,
       guiCursor: 0,
       mirrorCursor: 0,
+      shellCursor: 0,
       uninstallRemoveHap: false,
       uninstallCursor: 1,
       toast: null,
@@ -595,6 +628,9 @@ class FullscreenTui {
         break;
       case "mirror-picker":
         this.handleMirrorPickerKey(seq);
+        break;
+      case "shell-picker":
+        this.handleShellPickerKey(seq);
         break;
       case "confirm-uninstall":
         this.handleUninstallConfirmKey(seq);
@@ -909,7 +945,7 @@ class FullscreenTui {
     }
     if (seq === "s" || seq === "S") {
       if (this.state.status?.installed) {
-        void this.launchUbuntuShell();
+        void this.launchLinuxShell();
       }
       return;
     }
@@ -923,29 +959,57 @@ class FullscreenTui {
     }
   }
 
-  private readonly dashItems = [
-    { key: "1", icon: "❯_", title: "进入交互终端 (apt-ohos-shell)", desc: "启动完整 Linux Bash 环境，支持所有 apt 软件包" },
-    { key: "2", icon: "↻ ", title: "更新软件源并升级已安装包 (apt update && upgrade)", desc: "同步仓库索引并更新已安装的 APT 软件" },
-    { key: "u", icon: "⬆ ", title: "检查并更新 apt-ohos 与图形容器 HAP (无损热更新)", desc: "自动优选 GitCode/GitHub 线路升级 CLI、运行时与 HAP，保留所有软件" },
-    { key: "3", icon: "▣ ", title: "GUI 显示与图形容器 HAP 管理", desc: "安装/启停后台服务、原地更新或重签显示容器 HAP" },
-    { key: "4", icon: "⇄ ", title: "切换 APT 镜像源", desc: "在清华 TUNA / 中科大 / 阿里云 / 华为云 / 官方源间切换" },
-    { key: "5", icon: "⚙ ", title: "刷新 Shell 环境变量 (~/.zshrc)", desc: "自动写入 PATH、env.sh 与证书环境变量" },
-    { key: "6", icon: "✦ ", title: "系统完整性检查与一键修复", desc: "重新执行 ELF 重定位自签名、ldconfig 与编译器包装校验" },
-    { key: "7", icon: "★ ", title: "华为开发者账号登录与设备状态", desc: "管理 HAP 自动签名所需的华为账号授权与 HDC 设备连接" },
-    { key: "8", icon: "⟳ ", title: "重新安装 / 覆盖部署 apt-ohos", desc: "打开安装向导重新部署全新环境" },
-    { key: "9", icon: "✕ ", title: "卸载 apt-ohos", desc: "停止后台服务、清理环境变量、删除环境目录（可选卸载 HAP）" },
-    { key: "q", icon: "⏻ ", title: "退出控制台", desc: "返回 HarmonyOS 终端" },
+  private readonly shellPresets = [
+    { path: "/bin/bash", pkg: "bash", name: "Bash (/bin/bash)", desc: "标准 Linux Shell，内置补全与彩色提示符（默认）" },
+    { path: "/usr/bin/zsh", pkg: "zsh", name: "Zsh (/usr/bin/zsh)", desc: "强大的 Linux Zsh（独立 /root/.zshrc，未装时自动 apt 安装）" },
+    { path: "/usr/bin/fish", pkg: "fish", name: "Fish (/usr/bin/fish)", desc: "开箱即用的智能补全 Shell（未装时自动 apt 安装）" },
+    { path: "/bin/sh", pkg: "dash", name: "POSIX Sh (/bin/sh)", desc: "轻量标准 POSIX dash" },
   ];
 
+  private getDashItems(): { key: string; icon: string; title: string; desc: string }[] {
+    const st = this.state.status;
+    const isAct = Boolean(st?.activated);
+    return [
+      { key: "1", icon: "❯_", title: "立即进入纯净 Linux 终端 (apt-ohos enter)", desc: `启动 ${st?.linuxShell || "/bin/bash"}，独立 /root 家目录 + 宿主机文件软链` },
+      {
+        key: "2",
+        icon: isAct ? "⏸ " : "▶ ",
+        title: isAct ? "停用默认终端接管 (apt-ohos deactivate)" : "激活默认终端接管 (apt-ohos activate)",
+        desc: isAct
+          ? "关闭新终端自动进入 Linux，恢复原生鸿蒙终端（零污染 HarmonyBrew）"
+          : "开启后新开终端自动接管为纯净 Linux ARM64 环境（独立 /root 家目录）",
+      },
+      { key: "3", icon: "🐚", title: `切换默认 Linux Shell (当前: ${st?.linuxShell || "/bin/bash"})`, desc: "在 Linux 版 bash / zsh / fish / sh 间切换（未装可一键安装）" },
+      { key: "4", icon: "↻ ", title: "更新软件源并升级已安装包 (apt update && upgrade)", desc: "在纯净 Linux 环境中同步仓库索引并升级全部已装 APT 软件" },
+      { key: "u", icon: "⬆ ", title: "检查并更新 apt-ohos 与图形容器 HAP (无损热更新)", desc: "自动优选 GitCode/GitHub 线路升级 CLI、运行时与 HAP，保留所有软件" },
+      { key: "5", icon: "▣ ", title: "GUI 显示与图形容器 HAP 管理", desc: "安装/启停后台服务、原地更新或重签显示容器 HAP" },
+      { key: "6", icon: "⇄ ", title: "切换 APT 镜像源", desc: "在清华 TUNA / 中科大 / 阿里云 / 华为云 / 官方源间切换" },
+      { key: "7", icon: "✦ ", title: "系统完整性检查与一键修复", desc: "重新执行 ELF 重定位自签名、ldconfig、独立家目录与接管校验" },
+      { key: "8", icon: "★ ", title: "华为开发者账号与本机 HDC 无线调试", desc: "管理 HAP 自动签名所需的华为账号授权与动态 HDC 端口" },
+      { key: "9", icon: "✕ ", title: "卸载 apt-ohos", desc: "停止后台服务、清理宿主机接管配置、删除环境目录（可选卸载 HAP）" },
+      { key: "q", icon: "⏻ ", title: "退出控制台", desc: "返回当前终端" },
+    ];
+  }
+
   private handleDashboardKey(seq: string): void {
-    const n = this.dashItems.length;
+    const items = this.getDashItems();
+    const n = items.length;
     if (seq === "q" || seq === "Q") {
       this.quit(0);
       return;
     }
     if (seq === "u" || seq === "U") {
-      this.state.dashCursor = 2;
-      void this.triggerDashboardAction(2);
+      const idx = items.findIndex((it) => it.key === "u");
+      if (idx >= 0) {
+        this.state.dashCursor = idx;
+        void this.triggerDashboardAction(idx);
+      }
+      return;
+    }
+    if (seq === "w" || seq === "W") {
+      this.state.wizardCursor = 0;
+      this.state.screen = "wizard";
+      this.render();
       return;
     }
     if (seq === "r" || seq === "R") {
@@ -969,7 +1033,7 @@ class FullscreenTui {
       return;
     }
     if (seq >= "1" && seq <= "9") {
-      const idx = this.dashItems.findIndex((it) => it.key === seq);
+      const idx = items.findIndex((it) => it.key === seq);
       if (idx >= 0) {
         this.state.dashCursor = idx;
         void this.triggerDashboardAction(idx);
@@ -986,19 +1050,49 @@ class FullscreenTui {
     const root = this.state.status?.root || this.state.installRoot;
     switch (idx) {
       case 0:
-        await this.launchUbuntuShell();
+        await this.launchLinuxShell();
         break;
-      case 1:
+      case 1: {
+        const isAct = Boolean(this.state.status?.activated);
+        if (isAct) {
+          await this.runStreamedTask("停用默认 Linux 终端接管", [
+            "deactivate",
+            "--root",
+            root,
+            "--bin-dir",
+            defaultBinDir(),
+          ]);
+        } else {
+          await this.runStreamedTask("激活默认 Linux 终端接管", [
+            "activate",
+            "--root",
+            root,
+            "--bin-dir",
+            defaultBinDir(),
+            "--no-enter",
+          ]);
+        }
+        break;
+      }
+      case 2: {
+        const curShell = this.state.status?.linuxShell || "/bin/bash";
+        const found = this.shellPresets.findIndex((s) => s.path === curShell);
+        this.state.shellCursor = found >= 0 ? found : 0;
+        this.state.screen = "shell-picker";
+        this.render();
+        break;
+      }
+      case 3:
         await this.runInteractiveSubprocess(
-          [`${root}/bin/bash`, "-c", `source "${root}/env.sh" && apt update && apt upgrade -y`],
-          ubuntuEnv(root),
-          "==> 正在执行 apt update && apt upgrade -y ...",
+          [findEngineBinary(), "run", "--root", root, "--bin-dir", defaultBinDir(), "--", "/bin/bash", "-c", "apt update && apt upgrade -y"],
+          hostEnv(),
+          "==> 正在纯净 Linux 环境中执行 apt update && apt upgrade -y ...",
           true
         );
         await this.refreshStatus();
         this.render();
         break;
-      case 2: {
+      case 4: {
         this.state.toast = { text: "正在检查远程最新版本...", tone: "info" };
         this.render();
         const info = await queryUpdate(root, this.state.distDir);
@@ -1026,26 +1120,17 @@ class FullscreenTui {
         await this.executeSelfUpdate(false, false);
         break;
       }
-      case 3:
+      case 5:
         await this.refreshStatus();
         this.state.guiCursor = 0;
         this.state.screen = "gui-panel";
         this.render();
         break;
-      case 4:
+      case 6:
         this.state.screen = "mirror-picker";
         this.render();
         break;
-      case 5:
-        await this.runStreamedTask("刷新 Shell 环境变量", [
-          "configure-env",
-          "--root",
-          root,
-          "--bin-dir",
-          defaultBinDir(),
-        ]);
-        break;
-      case 6:
+      case 7:
         await this.runStreamedTask("系统自检与一键修复", [
           "repair",
           "--root",
@@ -1054,18 +1139,13 @@ class FullscreenTui {
           defaultBinDir(),
         ]);
         break;
-      case 7:
-        this.state.auth = await queryAuth();
+      case 8:
+        await this.refreshStatus();
         this.state.authReturnTarget = "dashboard";
-        this.state.authNotice = this.state.auth.loggedIn && this.state.auth.hdcTarget
+        this.state.authNotice = this.state.auth?.loggedIn && this.state.auth?.hdcTarget
           ? `当前已登录 (${this.state.auth.user}) 且本机 HDC 已连接 (${this.state.auth.hdcTarget})。可按 T 切换 HDC 端口或按 Enter 重新登录。`
           : this.buildAuthMissingNotice("华为账号与本机 HDC 调试配置");
         this.state.screen = "huawei-auth";
-        this.render();
-        break;
-      case 8:
-        this.state.wizardCursor = 0;
-        this.state.screen = "wizard";
         this.render();
         break;
       case 9:
@@ -1080,16 +1160,75 @@ class FullscreenTui {
     }
   }
 
-  private async launchUbuntuShell(): Promise<void> {
+  private async launchLinuxShell(): Promise<void> {
     const root = this.state.status?.root || this.state.installRoot;
+    const sh = this.state.status?.linuxShell || "/bin/bash";
     await this.runInteractiveSubprocess(
-      [`${root}/usr/local/bin/apt-ohos-shell`],
-      ubuntuEnv(root),
-      `==> 已进入 apt-ohos Ubuntu 24.04 ARM64 终端 (${root})，输入 exit 返回 TUI 控制台`,
+      [findEngineBinary(), "enter", "--root", root, "--bin-dir", defaultBinDir()],
+      hostEnv(),
+      `==> 已进入纯净 Linux ARM64 终端 (${sh} · 独立家目录 /root)，输入 exit 返回控制台；ohos-host 可临时调用宿主机命令`,
       false
     );
     await this.refreshStatus();
     this.render();
+  }
+
+  private handleShellPickerKey(seq: string): void {
+    const n = this.shellPresets.length;
+    if (seq === "\x1b" || seq === "q" || seq === "Q") {
+      this.state.screen = "dashboard";
+      this.render();
+      return;
+    }
+    if (seq === "\x1b[A" || seq === "k") {
+      this.state.shellCursor = (this.state.shellCursor + n - 1) % n;
+      this.render();
+      return;
+    }
+    if (seq === "\x1b[B" || seq === "j" || seq === "\t") {
+      this.state.shellCursor = (this.state.shellCursor + 1) % n;
+      this.render();
+      return;
+    }
+    if (seq === "\r" || seq === "\n") {
+      const picked = this.shellPresets[this.state.shellCursor];
+      const root = this.state.status?.root || this.state.installRoot;
+      const installed = (this.state.status?.installedShells || []).includes(picked.path);
+      void (async () => {
+        if (!installed) {
+          const code = await this.runInteractiveSubprocess(
+            [
+              findEngineBinary(),
+              "run",
+              "--root",
+              root,
+              "--bin-dir",
+              defaultBinDir(),
+              "--",
+              "/bin/bash",
+              "-c",
+              `apt update && apt install -y ${picked.pkg}`,
+            ],
+            hostEnv(),
+            `==> 正在通过 APT 安装 Linux 版 ${picked.pkg} ...`,
+            false
+          );
+          if (code !== 0) {
+            await this.refreshStatus();
+            this.state.toast = { text: `安装 ${picked.pkg} 失败 (exit ${code})`, tone: "err" };
+            this.state.screen = "dashboard";
+            this.render();
+            return;
+          }
+        }
+        await this.runStreamedTask(`切换默认 Linux Shell -> ${picked.path}`, [
+          "default-shell",
+          picked.path,
+          "--root",
+          root,
+        ]);
+      })();
+    }
   }
 
   private readonly guiPanelItems = [
@@ -1447,9 +1586,14 @@ class FullscreenTui {
         body = this.renderGuiPanel(cols);
         break;
       case "mirror-picker":
-        subtitle = "切换 Ubuntu 24.04 ARM64 APT 镜像源";
+        subtitle = "切换 APT 镜像源";
         hints = "↑/↓ 选择镜像源  │  Enter 立即应用  │  Esc 返回";
         body = this.renderMirrorPicker(cols);
+        break;
+      case "shell-picker":
+        subtitle = "切换默认 Linux Shell (bash / zsh / fish / sh)";
+        hints = "↑/↓ 选择 Shell  │  Enter 立即切换（未安装将自动 apt 安装）  │  Esc 返回";
+        body = this.renderShellPicker(cols);
         break;
       case "confirm-uninstall":
         subtitle = "卸载确认";
@@ -1534,7 +1678,7 @@ class FullscreenTui {
     }
 
     cfgLines.push("");
-    cfgLines.push(`  ${C.emerald}✓${C.reset} ${C.subtext}自动配置环境变量:${C.reset} ${C.text}安装完成后自动写入 ~/.zshrc (及 .bashrc/.profile)，新开终端即生效${C.reset}`);
+    cfgLines.push(`  ${C.emerald}✓${C.reset} ${C.subtext}纯净隔离接管:${C.reset} ${C.text}安装后默认接管新开终端进入纯净 Linux 环境（独立 /root 家目录，零污染 HarmonyBrew，可随时停用）${C.reset}`);
     cfgLines.push("");
 
     const startSelected = this.state.wizardCursor === 3;
@@ -1723,15 +1867,16 @@ class FullscreenTui {
     ];
 
     if (st?.installed) {
-      lines.push(`${C.subtext}安装路径:${C.reset} ${C.text}${st.root}${C.reset}`);
-      lines.push(`${C.subtext}发行版本:${C.reset} ${C.text}${st.ubuntuVersion || "Ubuntu 24.04 ARM64"}${C.reset} (${st.packageCount} 个软件包)`);
-      lines.push(`${C.subtext}环境变量:${C.reset} ${st.envConfigured ? `${C.emerald}✓ 已写入 ~/.zshrc${C.reset} ${C.dim}(当前终端请执行: source ~/.zshrc)${C.reset}` : `${C.amber}未配置${C.reset}`}`);
+      lines.push(`${C.subtext}安装路径:${C.reset} ${C.text}${st.root}${C.reset}  │  ${C.subtext}独立家目录:${C.reset} ${C.text}${st.linuxHome || "/root"}${C.reset} ${C.dim}(已软链 ~/Documents ~/Download ~/host)${C.reset}`);
+      lines.push(`${C.subtext}运行环境:${C.reset} ${C.text}${st.ubuntuVersion || "Linux ARM64"}${C.reset} (${st.packageCount} 个软件包 · 默认 Shell ${st.linuxShell || "/bin/bash"})`);
+      lines.push(`${C.subtext}终端接管:${C.reset} ${st.activated ? `${C.emerald}● 已激活${C.reset} ${C.dim}(新开终端自动进入纯净 Linux，不污染 HarmonyBrew)${C.reset}` : `${C.amber}○ 已停用${C.reset} ${C.dim}(可用 apt-ohos activate 重新启用)${C.reset}`}`);
       lines.push(`${C.subtext}GUI/GPU :${C.reset} ${st.guiPackagesInstalled ? `${C.emerald}✓ 已安装${C.reset}` : `${C.subtext}未安装 (可在管理控制台随时安装)${C.reset}`}  │  HAP: ${st.hapInstalled ? `${C.emerald}✓ com.aptohos.display${C.reset}` : `${C.subtext}未安装${C.reset}`}`);
       lines.push("");
       lines.push(`${C.cyan}快速上手:${C.reset}`);
-      lines.push(`  • ${C.text}source ~/.zshrc${C.reset}            ${C.dim}# 立即在当前终端生效${C.reset}`);
-      lines.push(`  • ${C.text}apt update && apt install${C.reset}  ${C.dim}# 直接安装 Linux ARM64 软件包${C.reset}`);
-      lines.push(`  • ${C.text}apt-ohos${C.reset}                   ${C.dim}# 随时打开交互式管理控制台${C.reset}`);
+      lines.push(`  • ${C.text}新开终端 / apt-ohos activate${C.reset} ${C.dim}# 自动进入 100% 纯净 Linux ARM64 Shell${C.reset}`);
+      lines.push(`  • ${C.text}apt update && apt install${C.reset}    ${C.dim}# 直接安装 Linux ARM64 软件包（如 zsh / git / python3）${C.reset}`);
+      lines.push(`  • ${C.text}ohos-host [命令]${C.reset}             ${C.dim}# 在 Linux 内随时临时切回纯净鸿蒙环境 / 运行 brew、hdc${C.reset}`);
+      lines.push(`  • ${C.text}apt-ohos deactivate${C.reset}          ${C.dim}# 随时停用默认接管，恢复原生鸿蒙终端${C.reset}`);
     } else if (ok) {
       lines.push(`${C.subtext}apt-ohos 环境已清理完毕。随时运行 ${C.text}apt-ohos${C.subtext} 可重新进入安装向导。${C.reset}`);
     }
@@ -1739,7 +1884,7 @@ class FullscreenTui {
     lines.push("");
     lines.push(
       `  ${badge("Enter", "info")} ${st?.installed ? "进入管理控制台" : "返回安装向导"}   ` +
-        (st?.installed ? `${badge("  S  ", "ok")} 立即进入 Ubuntu Shell   ` : "") +
+        (st?.installed ? `${badge("  S  ", "ok")} 立即进入纯净 Linux 终端   ` : "") +
         `${badge("  Q  ", "warn")} 退出`
     );
 
@@ -1761,14 +1906,17 @@ class FullscreenTui {
     const mirrorName =
       MIRROR_PRESETS.find((m) => m.url === st.mirror)?.name || st.mirror || "未配置";
 
+    const actStr = st.activated
+      ? `${C.emerald}● 已激活${C.reset} ${C.dim}(默认接管新终端)${C.reset}`
+      : `${C.amber}○ 未激活${C.reset} ${C.dim}(仅按需进入)${C.reset}`;
     const envCard = box(
-      "Linux 运行时环境",
+      "纯净 Linux ARM64 环境",
       [
-        `${C.subtext}发行版  :${C.reset} ${C.text}${C.bold}${st.ubuntuVersion || "Ubuntu 24.04 ARM64"}${C.reset}`,
-        `${C.subtext}安装路径:${C.reset} ${C.text}${st.root}${C.reset}`,
+        `${C.subtext}终端接管:${C.reset} ${actStr}`,
+        `${C.subtext}默认Shell:${C.reset} ${C.cyan}${st.linuxShell || "/bin/bash"}${C.reset}  ${C.subtext}家目录:${C.reset} ${C.text}${st.linuxHome || "/root"}${C.reset}`,
         `${C.subtext}软件包  :${C.reset} ${C.cyan}${st.packageCount}${C.reset} ${C.subtext}已安装  ·  磁盘 ${C.text}${st.diskUsageMb} MB${C.reset}`,
+        `${C.subtext}安装路径:${C.reset} ${C.text}${st.root}${C.reset}`,
         `${C.subtext}镜像源  :${C.reset} ${C.text}${mirrorName}${C.reset}`,
-        `${C.subtext}环境变量:${C.reset} ${st.envConfigured ? `${C.emerald}✓ 已配置 (~/.zshrc)${C.reset}` : `${C.amber}⚠ 未写入 Shell RC${C.reset}`}`,
       ],
       leftW,
       { borderColor: C.border, titleColor: C.brand }
@@ -1804,7 +1952,7 @@ class FullscreenTui {
             : st.hdcUnauthorizedTarget
               ? `${C.amber}等待授权 (${st.hdcUnauthorizedTarget})${C.reset}`
               : st.hdcKeyDesync
-                ? `${C.coral}密钥异常 (按 7→K 重置)${C.reset}`
+                ? `${C.coral}密钥异常 (按 8→K 重置)${C.reset}`
                 : st.hdcDetectedPort
                   ? `${C.amber}未连接 (动态端口 ${st.hdcDetectedPort})${C.reset}`
                   : `${C.amber}未连接${C.reset}`
@@ -1816,9 +1964,10 @@ class FullscreenTui {
 
     const topCards = sideBySide(envCard, guiCard, leftW, 2);
 
+    const dashItems = this.getDashItems();
     const menuLines: string[] = [];
-    for (let i = 0; i < this.dashItems.length; i++) {
-      const it = this.dashItems[i];
+    for (let i = 0; i < dashItems.length; i++) {
+      const it = dashItems[i];
       const sel = i === this.state.dashCursor;
       const line = `${sel ? `${C.cyan}${C.bold}▶` : " "} ${C.dim}[${it.key}]${C.reset} ${C.cyan}${it.icon}${C.reset} ${sel ? `${C.text}${C.bold}` : C.text}${it.title}${C.reset}  ${C.dim}— ${it.desc}${C.reset}`;
       menuLines.push(sel ? `${C.bgSelect}${padRight(line, w - 4)}${C.reset}` : line);
@@ -1899,7 +2048,35 @@ class FullscreenTui {
       const s = `${sel ? `${C.cyan}${C.bold}▶` : " "}  ${sel ? `${C.text}${C.bold}` : C.text}${m.name}${mark}  ${C.dim}${m.url}${C.reset}`;
       return sel ? `${C.bgSelect}${padRight(s, w - 4)}${C.reset}` : s;
     });
-    const card = box("选择 Ubuntu 24.04 ARM64 APT 镜像源", lines, w, {
+    const card = box("选择 APT 镜像源", lines, w, {
+      borderColor: C.borderFocus,
+      titleColor: C.cyan,
+    });
+    return ["", ...card.map((l) => indent + l)];
+  }
+
+  private renderShellPicker(cols: number): string[] {
+    const w = Math.min(cols - 4, 94);
+    const indent = " ".repeat(Math.max(1, Math.floor((cols - w) / 2)));
+    const cur = this.state.status?.linuxShell || "/bin/bash";
+    const installed = new Set(this.state.status?.installedShells || []);
+    const lines = [
+      `${C.subtext}激活后将完全接管为所选 Linux ARM64 Shell（使用独立 /root 家目录配置，不影响宿主机 ~/.zshrc）。${C.reset}`,
+      "",
+      ...this.shellPresets.map((sh, i) => {
+        const sel = i === this.state.shellCursor;
+        const isCur = sh.path === cur;
+        const isInst = installed.has(sh.path);
+        const tag = isCur
+          ? `${C.emerald} (当前默认)${C.reset}`
+          : isInst
+            ? `${C.cyan} (已安装)${C.reset}`
+            : `${C.amber} (回车自动 apt 安装)${C.reset}`;
+        const s = `${sel ? `${C.cyan}${C.bold}▶` : " "}  ${sel ? `${C.text}${C.bold}` : C.text}${sh.name}${tag}  ${C.dim}— ${sh.desc}${C.reset}`;
+        return sel ? `${C.bgSelect}${padRight(s, w - 4)}${C.reset}` : s;
+      }),
+    ];
+    const card = box("切换默认 Linux Shell", lines, w, {
       borderColor: C.borderFocus,
       titleColor: C.cyan,
     });
@@ -1918,8 +2095,8 @@ class FullscreenTui {
         : `  ${txt}`;
 
     const lines = [
-      `${C.coral}${C.bold}⚠ 警告：此操作将彻底删除 ${root} 及其中的所有 Ubuntu 软件包和数据！${C.reset}`,
-      `${C.subtext}同时会停止 GPU/GUI 后台服务并移除 ~/.zshrc 中的 apt-ohos 环境变量配置。${C.reset}`,
+      `${C.coral}${C.bold}⚠ 警告：此操作将彻底删除 ${root} 及其中的所有 Linux 软件包和 /root 家目录数据！${C.reset}`,
+      `${C.subtext}同时会停止 GPU/GUI 后台服务并移除 ~/.zshrc 中的 apt-ohos 终端接管配置（不影响宿主机 ~/Documents 等文件）。${C.reset}`,
       "",
       row(0, `${chk} 同时卸载鸿蒙 GUI 显示容器 HAP (com.aptohos.display)`),
       "",

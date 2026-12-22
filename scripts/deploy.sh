@@ -129,8 +129,11 @@ chmod 0755 "$ROOT/usr/libexec/apt-ohos-systemctl"
 mkdir -p "$ROOT/usr/local/bin"
 cp -f "$PROJECT_DIR/rootfs-overlay/usr/local/bin/sudo" "$ROOT/usr/local/bin/sudo"
 chmod 0755 "$ROOT/usr/local/bin/sudo"
-cp -f "$PROJECT_DIR/rootfs-overlay/usr/local/bin/apt-ohos-shell" "$ROOT/usr/local/bin/apt-ohos-shell"
-chmod 0755 "$ROOT/usr/local/bin/apt-ohos-shell"
+cp -f "$PROJECT_DIR/rootfs-overlay/usr/local/bin/apt-ohos" "$ROOT/usr/local/bin/apt-ohos"
+chmod 0755 "$ROOT/usr/local/bin/apt-ohos"
+cp -f "$PROJECT_DIR/rootfs-overlay/usr/local/bin/ohos-host" "$ROOT/usr/local/bin/ohos-host"
+chmod 0755 "$ROOT/usr/local/bin/ohos-host"
+rm -f "$ROOT/usr/local/bin/apt-ohos-shell" "$ROOT/env.sh"
 cp -f "$PROJECT_DIR/rootfs-overlay/usr/libexec/apt-ohos-post-dpkg" \
     "$ROOT/usr/libexec/apt-ohos-post-dpkg"
 chmod 0755 "$ROOT/usr/libexec/apt-ohos-post-dpkg"
@@ -216,89 +219,10 @@ if [[ -d "$BREW_PREFIX/share/terminfo/a" ]]; then
     cp -f "$BREW_PREFIX/share/terminfo/a/alacritty"* "$ROOT/usr/share/terminfo/a/" 2>/dev/null || true
 fi
 
-echo "==> Writing $ROOT/env.sh..."
-cat > "$ROOT/env.sh" <<EOF
-# Source this file to activate the apt-ohos Ubuntu 24.04 arm64 environment:
-#   source $ROOT/env.sh
-# Or run \`$ROOT/usr/local/bin/apt-ohos-shell\` to enter a full Ubuntu bash session
-# with a unified /tmp view and bash-completion.
-export APT_OHOS_ROOT="$ROOT"
-case ":\$PATH:" in
-    *":$ROOT/usr/local/bin:"*) ;;
-    *) export PATH="$ROOT/usr/local/sbin:$ROOT/usr/local/bin:$ROOT/usr/sbin:$ROOT/usr/bin:$ROOT/sbin:$ROOT/bin:$ROOT/rt/bin:\$PATH" ;;
-esac
-# Unified hmfs TMPDIR (prevents GNU make jobserver mkfifo EPERM on hmdfs \$HOME
-# and keeps host + Ubuntu tools sharing the same temp directory).
-export TMPDIR="$ROOT/tmp"
-# Export TLS CA paths so dynamic Go/Python/Node/curl tools always find Ubuntu CA certs.
-export SSL_CERT_FILE="$ROOT/etc/ssl/certs/ca-certificates.crt"
-export SSL_CERT_DIR="$ROOT/etc/ssl/certs"
-export REQUESTS_CA_BUNDLE="$ROOT/etc/ssl/certs/ca-certificates.crt"
-export CURL_CA_BUNDLE="$ROOT/etc/ssl/certs/ca-certificates.crt"
-export NODE_EXTRA_CA_CERTS="$ROOT/etc/ssl/certs/ca-certificates.crt"
-# Use C.UTF-8 unless the requested locale is actually installed inside Ubuntu
-# (prevents perl locale warnings and CJK/UTF-8 terminal width corruption).
-if [ -z "\${LANG:-}" ] || ! "$ROOT/usr/bin/locale" -a 2>/dev/null | grep -iq "^\${LANG%%.*}\.utf8\$"; then
-    export LANG="C.UTF-8"
+if command -v apt-ohos-engine >/dev/null 2>&1; then
+    apt-ohos-engine activate --root "$ROOT" --no-enter
 fi
-export TERMINFO_DIRS="$ROOT/usr/share/terminfo:$BREW_PREFIX/share/terminfo"
-# Default X11 display (started via `systemctl start apt-ohos-gui`) & native HiDPI env
-export DISPLAY="\${DISPLAY:-:1}"
-# Keep XDG dirs on native hmfs (/root -> $ROOT/root, supports Unix sockets/symlinks/flock)
-# instead of HarmonyOS terminal sandbox (/data/storage/el2/base/haps/*) or hmdfs (/storage/Users/*).
-case "\${XDG_CONFIG_HOME:-}" in
-    ""|/data/storage/el2/base/haps/*|/storage/Users/*) export XDG_CONFIG_HOME="/root/.config" ;;
-esac
-case "\${XDG_CACHE_HOME:-}" in
-    ""|/data/storage/el2/base/haps/*|/storage/Users/*) export XDG_CACHE_HOME="/root/.cache" ;;
-esac
-case "\${XDG_DATA_HOME:-}" in
-    ""|/data/storage/el2/base/haps/*|/storage/Users/*) export XDG_DATA_HOME="/root/.local/share" ;;
-esac
-export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/apt-ohos-xdg}"
-mkdir -p "\$XDG_RUNTIME_DIR" /root/.config /root/.cache /root/.local/share/applications 2>/dev/null || true
-export DBUS_SESSION_BUS_ADDRESS="\${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/apt-ohos-xdg/bus}"
-export QTWEBENGINE_DISABLE_SANDBOX="1"
-export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS="\${WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS:-1}"
-# Enable FUSE-less AppImage extraction (HarmonyOS has no /dev/fuse or UserNS mount)
-export APPIMAGE_EXTRACT_AND_RUN="\${APPIMAGE_EXTRACT_AND_RUN:-1}"
-export XCURSOR_THEME="\${XCURSOR_THEME:-Adwaita}"
-export XCURSOR_SIZE="\${XCURSOR_SIZE:-36}"
-# Single source of truth for 2x HiDPI: Xtigervnc -dpi 192 + Xft.dpi: 192.
-# Do NOT stack GDK_SCALE=2 or QT_SCALE_FACTOR=2 on top of 192 DPI (causes 4x double-scaling!).
-unset GDK_SCALE GDK_DPI_SCALE QT_SCALE_FACTOR 2>/dev/null || true
-export QT_AUTO_SCREEN_SCALE_FACTOR="\${QT_AUTO_SCREEN_SCALE_FACTOR:-1}"
-# Auto-enable Maleoon 916 hardware GPU bridge (virpipe) whenever virgl_test_server is installed
-if [ -z "\${GALLIUM_DRIVER:-}" ] && [ -x "$ROOT/rt/bin/virgl_test_server" ]; then
-    export GALLIUM_DRIVER="virpipe"
-fi
-# In HarmonyOS native zsh, auto-prepare external Linux ELFs & Type 2 AppImages before execve
-if [ -n "\${ZSH_VERSION:-}" ]; then
-    eval '
-    _apt_ohos_zsh_preexec() {
-        local _ao_w _ao_cmd=""
-        for _ao_w in \${(z)1}; do
-            case "\$_ao_w" in
-                [A-Za-z_][A-Za-z0-9_]*=*) continue ;;
-                *) _ao_cmd="\${(Q)_ao_w}"; break ;;
-            esac
-        done
-        case "\$_ao_cmd" in
-            */*)
-                case "\$_ao_cmd" in
-                    "~"/*) _ao_cmd="\${HOME}\${_ao_cmd#\\~}" ;;
-                esac
-                if [ -f "\$_ao_cmd" ] && [ -x "$ROOT/usr/libexec/apt-ohos" ]; then
-                    "$ROOT/usr/libexec/apt-ohos" prepare --virtual --follow "\$_ao_cmd" 2>/dev/null || true
-                fi
-                ;;
-        esac
-    }
-    (( \${preexec_functions[(I)_apt_ohos_zsh_preexec]} )) || preexec_functions+=(_apt_ohos_zsh_preexec)
-    '
-fi
-EOF
 
 echo "==> Deployment complete!"
-echo "    Activate with: source $ROOT/env.sh"
-echo "    Then run:      apt update && apt install -y tree"
+echo "    Enter Linux environment: apt-ohos activate"
+echo "    Run single command:      apt-ohos run apt update"

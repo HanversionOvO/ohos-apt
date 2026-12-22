@@ -3,15 +3,19 @@
 
 use crate::crypto::sha256_file_hex;
 use crate::deploy::{
-    atomic_copy_dir_recursive, atomic_copy_file, chmod_mode, configure_shell_env, control_service,
-    download_file, is_service_active, run_streamed, select_release_bases_for_version, write_env_sh,
-    GLIBC_CORE_LIBS, RUNTIME_TAR_NAME, UNSIGNED_HAP_NAME,
+    atomic_copy_dir_recursive, atomic_copy_file, chmod_mode, control_service, download_file,
+    is_service_active, run_streamed, select_release_bases_for_version, GLIBC_CORE_LIBS,
+    RUNTIME_TAR_NAME, UNSIGNED_HAP_NAME,
 };
 use crate::hap::{
     check_auth_status, ensure_hdc_target, find_host_tool, home_dir, host_path_env,
     is_hap_installed_on_target, query_installed_hap_version_on_target, sign_and_install_hap,
 };
 use crate::json::{json_opt_str, json_str, EventEmitter};
+use crate::shell::{
+    configure_host_rc, had_legacy_env_sh_block, init_linux_home, is_activated,
+    is_host_rc_configured,
+};
 use std::env;
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -571,7 +575,8 @@ fn upgrade_runtime_inplace(
         "usr/sbin/policy-rc.d",
         "usr/bin/systemctl",
         "usr/local/bin/sudo",
-        "usr/local/bin/apt-ohos-shell",
+        "usr/local/bin/apt-ohos",
+        "usr/local/bin/ohos-host",
         "usr/libexec/apt-ohos-post-dpkg",
         "usr/libexec/apt-ohos-gui-start",
         "usr/libexec/apt-ohos-gpu-start",
@@ -602,11 +607,12 @@ fn upgrade_runtime_inplace(
     ]);
     run_streamed(&mut rel_cmd, emitter, "relocate")?;
 
-    // 5. Refresh ldconfig, env.sh & ~/.zshrc
+    // 5. Refresh ldconfig, isolated Linux HOME (/root) & host RC takeover state
     let mut ld_cmd = Command::new(root.join("rt/sbin/ldconfig"));
     run_streamed(&mut ld_cmd, emitter, "ldconfig")?;
-    write_env_sh(root)?;
-    configure_shell_env(root, bin_dir, emitter)?;
+    init_linux_home(root)?;
+    let keep_active = is_activated() || had_legacy_env_sh_block() || !is_host_rc_configured();
+    configure_host_rc(root, bin_dir, keep_active, emitter)?;
 
     // 6. Restore services if they were running before update
     if was_gpu || was_gui {
