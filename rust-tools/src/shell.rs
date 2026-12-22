@@ -477,7 +477,7 @@ fi
         marker = MANAGED_RC_MARKER
     );
     let bashrc_block = format!(
-        "\n{begin}\nif [ -f /etc/profile.d/apt-ohos.sh ]; then\n    . /etc/profile.d/apt-ohos.sh\nfi\ncase $- in\n    *i*)\n        PS1='\\[\\033[1;36m\\](apt-ohos)\\[\\033[0m\\] \\[\\033[1;32m\\]\\u@linux\\[\\033[0m\\]:\\[\\033[1;34m\\]\\w\\[\\033[0m\\]\\$ '\n        alias ls='ls --color=auto'\n        alias ll='ls -alF --color=auto'\n        alias la='ls -A --color=auto'\n        alias grep='grep --color=auto'\n        ;;\nesac\n{end}\n",
+        "\n{begin}\nif [ -f /etc/profile.d/apt-ohos.sh ]; then\n    . /etc/profile.d/apt-ohos.sh\nfi\ncase $- in\n    *i*)\n        PS1='\\[\\033[1;32m\\]\\u@apt-ohos\\[\\033[0m\\]:\\[\\033[1;34m\\]\\w\\[\\033[0m\\]\\$ '\n        alias ls='ls --color=auto'\n        alias ll='ls -alF --color=auto'\n        alias la='ls -A --color=auto'\n        alias grep='grep --color=auto'\n        ;;\nesac\n{end}\n",
         begin = RC_BEGIN,
         end = RC_END,
     );
@@ -492,7 +492,11 @@ HISTSIZE=5000
 SAVEHIST=10000
 setopt APPEND_HISTORY SHARE_HISTORY HIST_IGNORE_DUPS AUTO_CD
 
-PROMPT='%F{{cyan}}%B(apt-ohos)%b%f %F{{green}}%B%n@linux%b%f:%F{{blue}}%B%~%b%f%# '
+if [ "${{EUID:-1000}}" -eq 0 ]; then
+    PROMPT='%F{{green}}%B%n@apt-ohos%b%f:%F{{blue}}%B%~%b%f# '
+else
+    PROMPT='%F{{green}}%B%n@apt-ohos%b%f:%F{{blue}}%B%~%b%f%% '
+fi
 
 alias ls='ls --color=auto'
 alias ll='ls -alF --color=auto'
@@ -752,6 +756,20 @@ pub fn configure_linux_root_command(
     configure_linux_command_as(cmd, root, bin_dir, shell_path, true);
 }
 
+fn print_enter_banner() {
+    if !is_interactive_tty()
+        || env::var("APT_OHOS_QUIET").ok().as_deref() == Some("1")
+    {
+        return;
+    }
+    let ver = env!("CARGO_PKG_VERSION");
+    println!("\x1b[1;36m▸ apt-ohos\x1b[0m \x1b[2mv{ver}\x1b[0m");
+    println!(
+        "  \x1b[2m退出方式:\x1b[0m \x1b[1mexit\x1b[0m 退出当前终端 \x1b[2m·\x1b[0m \x1b[1mohos-host\x1b[0m 切回鸿蒙宿主机 \x1b[2m·\x1b[0m \x1b[1mapt-ohos deactivate\x1b[0m 停用接管\n"
+    );
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+}
+
 /// Replace current process with a 100% pure Linux ARM64 shell (bash / zsh / sh).
 pub fn enter_linux_shell(
     root: &Path,
@@ -789,6 +807,7 @@ pub fn enter_linux_shell(
         } else {
             cmd.arg("-i");
         }
+        print_enter_banner();
     } else {
         cmd.args(extra_args);
     }

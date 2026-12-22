@@ -1162,13 +1162,10 @@ class FullscreenTui {
 
   private async launchLinuxShell(): Promise<void> {
     const root = this.state.status?.root || this.state.installRoot;
-    const sh = this.state.status?.linuxShell || "/bin/bash";
-    const user = this.state.status?.linuxUser || "harmonyos";
-    const home = this.state.status?.linuxHome || "/home/harmonyos";
     await this.runInteractiveSubprocess(
       [findEngineBinary(), "enter", "--root", root, "--bin-dir", defaultBinDir()],
       hostEnv(),
-      `==> 已进入纯净 Linux ARM64 终端 (${user}@linux · ${sh} · ${home})，输入 exit 返回；sudo 可提权，ohos-host 可调用宿主机`,
+      undefined,
       false
     );
     await this.refreshStatus();
