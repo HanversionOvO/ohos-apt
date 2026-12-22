@@ -85,6 +85,15 @@ __apt_ohos_active (const char *root)
 }
 
 static inline int
+__ao_streq (const char *a, const char *b)
+{
+  size_t i = 0;
+  while (a[i] != '\0' && a[i] == b[i])
+    i++;
+  return a[i] == b[i];
+}
+
+static inline int
 __ao_is_passthrough (const char *path)
 {
   static const char *const pts[] = {
@@ -95,16 +104,6 @@ __ao_is_passthrough (const char *path)
     "/storage",
     "/mnt",
     "/media",
-    "/data",
-    "/system",
-    "/vendor",
-    "/chip_prod",
-    "/config",
-    "/cust",
-    "/module_update",
-    "/preload",
-    "/sys_prod",
-    "/version",
   };
   for (size_t i = 0; i < sizeof (pts) / sizeof (pts[0]); i++)
     if (__ao_match_pfx (path, pts[i]))
@@ -157,6 +156,18 @@ __ao_is_mapped (const char *path)
     "/cdrom",
     "/nonexistent",
     "/lost+found",
+    /* Isolate HarmonyOS host system partitions so Linux tools never probe
+       /system/bin/param, /data/service/hnp, /vendor, etc. and misidentify OS. */
+    "/data",
+    "/system",
+    "/vendor",
+    "/chip_prod",
+    "/config",
+    "/cust",
+    "/module_update",
+    "/preload",
+    "/sys_prod",
+    "/version",
   };
   for (size_t i = 0; i < sizeof (maps) / sizeof (maps[0]); i++)
     if (__ao_match_mapped_pfx (path, maps[i]))
@@ -192,10 +203,17 @@ __apt_ohos_translate (const char *path, char *buf, size_t buflen)
   if (__ao_match_pfx (path, root))
     return path;
 
-  /* Rule 3b: map /dev/shm -> <root>/dev/shm (native hmfs) BEFORE passthrough /dev
-     so POSIX shm_open/sem_open, Chrome/Electron/Firefox, Python multiprocessing,
-     and PostgreSQL get working shared memory without --disable-dev-shm-usage. */
-  if (__ao_match_pfx (path, "/dev/shm"))
+  /* Rule 3a: keep narrow exact-match passthrough ONLY for /system/etc/resolv.conf
+     so tools resolving realpath("/etc/resolv.conf") keep live host DNS while
+     /system, /system/bin/param, /system/etc remain hidden (ENOENT). */
+  if (__ao_streq (path, "/system/etc/resolv.conf"))
+    return path;
+
+  /* Rule 3b: map /dev/shm -> <root>/dev/shm (native hmfs) and hide
+     /dev/__parameters__ (HarmonyOS param shared memory) -> <root>/dev/__parameters__
+     (non-existent -> ENOENT) BEFORE passthrough /dev. */
+  if (__ao_match_pfx (path, "/dev/shm")
+      || __ao_match_pfx (path, "/dev/__parameters__"))
     {
       size_t rlen = __ao_strlen (root);
       size_t plen = __ao_strlen (path);
@@ -219,6 +237,43 @@ __apt_ohos_translate (const char *path, char *buf, size_t buflen)
 	  __ao_memcpy (buf, root, rlen);
 	  __ao_memcpy (buf + rlen, epci, sizeof (epci));
 	  return buf;
+	}
+    }
+
+  /* Rule 3d: virtualize /proc kernel identity files so tools never read
+     "HarmonyOS" / "HongMeng Kernel 1.13.0" or hit EACCES on /proc/version. */
+  if (path[1] == 'p' && path[2] == 'r' && path[3] == 'o' && path[4] == 'c'
+      && path[5] == '/')
+    {
+      const char *vrel = NULL;
+      size_t vlen = 0;
+      static const char v_ostype[] = "/usr/share/apt-ohos/proc/ostype";
+      static const char v_osrel[]  = "/usr/share/apt-ohos/proc/osrelease";
+      static const char v_ver[]    = "/usr/share/apt-ohos/proc/version";
+      if (__ao_streq (path, "/proc/sys/kernel/ostype"))
+	{
+	  vrel = v_ostype;
+	  vlen = sizeof (v_ostype);
+	}
+      else if (__ao_streq (path, "/proc/sys/kernel/osrelease"))
+	{
+	  vrel = v_osrel;
+	  vlen = sizeof (v_osrel);
+	}
+      else if (__ao_streq (path, "/proc/version"))
+	{
+	  vrel = v_ver;
+	  vlen = sizeof (v_ver);
+	}
+      if (vrel != NULL)
+	{
+	  size_t rlen = __ao_strlen (root);
+	  if (rlen + vlen <= buflen)
+	    {
+	      __ao_memcpy (buf, root, rlen);
+	      __ao_memcpy (buf + rlen, vrel, vlen);
+	      return buf;
+	    }
 	}
     }
 
@@ -556,15 +611,6 @@ __ao_ends_with (const char *s, const char *suf)
     if (s[sl - fl + i] != suf[i])
       return 0;
   return 1;
-}
-
-static inline int
-__ao_streq (const char *a, const char *b)
-{
-  size_t i = 0;
-  while (a[i] != '\0' && a[i] == b[i])
-    i++;
-  return a[i] == b[i];
 }
 
 static inline int

@@ -1580,7 +1580,7 @@ __uname (struct utsname *name)
   if (r == 0 && name != NULL && __apt_ohos_active (__apt_ohos_get_root ()))
     {
       static const char sysn[] = "Linux";
-      static const char rel[]  = "6.8.0-ohos";
+      static const char rel[]  = "6.8.0-45-generic";
       __ao_memcpy (name->sysname, sysn, sizeof (sysn));
       __ao_memcpy (name->release, rel, sizeof (rel));
     }

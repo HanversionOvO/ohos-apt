@@ -415,7 +415,7 @@ go_svc_dispatch (uint64_t *regs)
 	  {
 	    char *u = (char *) (uintptr_t) regs[0];
 	    static const char sysn[] = "Linux";
-	    static const char rel[]  = "6.8.0-ohos";
+	    static const char rel[]  = "6.8.0-45-generic";
 	    __ao_memcpy (u + 0, sysn, sizeof (sysn));
 	    __ao_memcpy (u + 130, rel, sizeof (rel));
 	  }

@@ -62,10 +62,19 @@ except OSError as e:
     assert e.errno == errno.EPROTONOSUPPORT, f"Expected EPROTONOSUPPORT, got {e}"
     print(f"  [PASS] {'NETLINK_AUDIT':22s} -> EPROTONOSUPPORT")
 
-# uname must report Linux + valid semver
+# uname must report Linux + standard Ubuntu 6.8 release (no -ohos suffix)
 u = os.uname()
-assert u.sysname == "Linux" and u.release.startswith("6.8."), f"Unexpected uname: {u}"
+assert u.sysname == "Linux" and u.release == "6.8.0-45-generic", f"Unexpected uname: {u}"
 print(f"  [PASS] {'uname':22s} -> {u.sysname} {u.release} {u.machine}")
+
+# Virtual /proc kernel identity & hidden HarmonyOS host system partitions
+assert open("/proc/sys/kernel/ostype").read().strip() == "Linux"
+assert open("/proc/sys/kernel/osrelease").read().strip() == "6.8.0-45-generic"
+assert open("/proc/version").read().startswith("Linux version 6.8.0-45-generic")
+for hidden in ("/system", "/system/bin/param", "/vendor", "/chip_prod", "/sys_prod", "/data/service/hnp", "/dev/__parameters__"):
+    assert not os.path.exists(hidden), f"HarmonyOS path leaked into Linux: {hidden}"
+assert "nameserver" in open("/etc/resolv.conf").read()
+print(f"  [PASS] {'linux-identity':22s} -> /proc virtualized & /system|/data hidden")
 PY
 
 echo "=== [2/6] Multi-package apt install stress test (over HTTPS) ==="
@@ -146,7 +155,9 @@ STATIC_DIR="$(mktemp -d "$ROOT/tmp/ao_static_abi.XXXXXX")"
 (
     cd "$STATIC_DIR"
     # Static Ubuntu packages: busybox-static & pure-Go static shfmt
-    busybox uname -a | grep -q 'Linux .* 6\.8\.0-ohos'
+    busybox uname -a | grep -q 'Linux .* 6\.8\.0-45-generic'
+    test "$(busybox cat /proc/sys/kernel/ostype)" = "Linux"
+    test ! -e /system/bin/param
     busybox id | grep -q 'uid=0'
     busybox sh -c 'cd /etc && test "$(pwd)" = "/etc" && /bin/echo BB_OK' | grep -q 'BB_OK'
     printf 'if [ "$a" = "1" ]; then\necho hi\nfi\n' > "$ROOT/tmp/ao_shfmt_check.sh"

@@ -1,6 +1,6 @@
 CC ?= /opt/apt-ohos/usr/bin/gcc
 CFLAGS ?= -O2 -Wall -Wextra -std=gnu11
-LDFLAGS ?= -lX11 -lXcomposite -lXdamage -lXfixes -lXtst -lm
+LDFLAGS ?= -lX11 -lXext -lXcomposite -lXdamage -lXfixes -lXtst -lm
 
 all: apt-ohos-wm-bridge
 

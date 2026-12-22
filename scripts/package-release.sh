@@ -97,6 +97,18 @@ elif [[ -f "$DIST_DIR/apt-ohos-runtime-arm64.tar.gz" ]]; then
     rm -rf "$STAGE/rootfs-overlay"
     mkdir -p "$STAGE/rootfs-overlay"
     cp -a "$PROJECT_DIR/rootfs-overlay/." "$STAGE/rootfs-overlay/"
+    if [[ -f "$GLIBC_OUT/lib64/libc.so.6" && -f "$GLIBC_OUT/lib/ld-linux-aarch64.so.1" && -f "$GLIBC_OUT/sbin/ldconfig" ]]; then
+        echo "    (Refreshing patched glibc from $GLIBC_OUT)"
+        rm -rf "$STAGE/glibc"
+        mkdir -p "$STAGE/glibc/lib64" "$STAGE/glibc/lib" "$STAGE/glibc/sbin"
+        cp -a "$GLIBC_OUT/lib64/"* "$STAGE/glibc/lib64/"
+        cp -a "$GLIBC_OUT/lib/ld-linux-aarch64.so.1" "$STAGE/glibc/lib/ld-linux-aarch64.so.1"
+        cp -f "$GLIBC_OUT/sbin/ldconfig" "$STAGE/glibc/sbin/ldconfig"
+        if [[ -d "$GLIBC_OUT/usr/lib/gconv" ]]; then
+            mkdir -p "$STAGE/glibc/usr/lib/gconv"
+            cp -a "$GLIBC_OUT/usr/lib/gconv/"* "$STAGE/glibc/usr/lib/gconv/"
+        fi
+    fi
     [[ -f "$CLI_BIN" ]] && cp -f "$CLI_BIN" "$STAGE/bin/apt-ohos-core"
     [[ -f "$STATIC_RT" ]] && cp -f "$STATIC_RT" "$STAGE/static-rt/ld-static-apt-ohos.so"
     [[ -f "$WM_BRIDGE" ]] && cp -f "$WM_BRIDGE" "$STAGE/bin/apt-ohos-wm-bridge"

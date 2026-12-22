@@ -29,6 +29,7 @@
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
@@ -719,7 +720,7 @@ static void launch_hap_window(TrackedWindow *w) {
             (char *)"--ps", (char *)"title", w->title[0] ? w->title : (char *)"Linux App",
             NULL
         };
-        execv("/system/bin/aa", argv);
+        syscall(SYS_execve, "/system/bin/aa", argv, environ);
         _exit(127);
     }
 }

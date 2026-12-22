@@ -6,8 +6,8 @@
   "gitcode_repo": "MikannQAQ/ohos-apt",
   "assets": {
     "apt-ohos-engine-ohos-arm64": "1c842cc47505c5fc62b4525e9ccf64f98d9f948a1ae8555f2db7b0e2019af92e",
-    "apt-ohos-tui-ohos-arm64.tar.gz": "48ce73b46bdac98aae3e513e6e42cccca8cb08e2fe724ab338c79d8f58688026",
-    "apt-ohos-runtime-arm64.tar.gz": "684ae88dd914ebb2aacfdfe35a6523b8e772db7f819f6b96cfd51758457ae400",
+    "apt-ohos-tui-ohos-arm64.tar.gz": "9107f103389f8965b47467947700fa7715a1d9c38734fedd9ebd3dba12b6c03a",
+    "apt-ohos-runtime-arm64.tar.gz": "7c5d1882024dce6d90f68bb6b6b29bda5dcbad27083b9ebcfb1dc32c8a48d208",
     "apt-ohos-display-unsigned.hap": "33ce53f62d499962d0b8c37ab2751f67e14b7b8dae168d1a921f41936c9ecd9b"
   }
 }

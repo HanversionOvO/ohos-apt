@@ -158,6 +158,9 @@ if [[ -x "$PROJECT_DIR/wm-bridge/apt-ohos-wm-bridge" ]]; then
     cp -f "$PROJECT_DIR/wm-bridge/apt-ohos-wm-bridge" "$ROOT/usr/libexec/apt-ohos-wm-bridge"
     chmod 0755 "$ROOT/usr/libexec/apt-ohos-wm-bridge"
 fi
+mkdir -p "$ROOT/usr/share/apt-ohos/proc"
+cp -f "$PROJECT_DIR/rootfs-overlay/usr/share/apt-ohos/proc/"* "$ROOT/usr/share/apt-ohos/proc/"
+chmod 0644 "$ROOT/usr/share/apt-ohos/proc/"*
 mkdir -p "$ROOT/etc/apt/apt.conf.d"
 cp -f "$PROJECT_DIR/rootfs-overlay/etc/apt/apt.conf.d/99apt-ohos.conf" \
     "$ROOT/etc/apt/apt.conf.d/99apt-ohos.conf"

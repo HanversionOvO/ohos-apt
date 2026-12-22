@@ -156,16 +156,6 @@ static const char PASSTHROUGH_PFX[][16] = {
     "/storage",
     "/mnt",
     "/media",
-    "/data",
-    "/system",
-    "/vendor",
-    "/chip_prod",
-    "/config",
-    "/cust",
-    "/module_update",
-    "/preload",
-    "/sys_prod",
-    "/version",
 };
 
 static const char MAPPED_PFX[][16] = {
@@ -189,6 +179,17 @@ static const char MAPPED_PFX[][16] = {
     "/cdrom",
     "/nonexistent",
     "/lost+found",
+    /* Hide HarmonyOS host system partitions from Linux guest processes */
+    "/data",
+    "/system",
+    "/vendor",
+    "/chip_prod",
+    "/config",
+    "/cust",
+    "/module_update",
+    "/preload",
+    "/sys_prod",
+    "/version",
 };
 
 static int root_is_active(const char *root) {
@@ -230,6 +231,64 @@ static const char *translate_path(const char *path, char *buf, size_t buflen) {
     }
     if (path[0] != '/') return path;
     if (ao_match_pfx(path, root)) return path;
+
+    /* Rule 3a: exact /system/etc/resolv.conf passthrough (for realpath DNS) */
+    {
+        const char rc[] = "/system/etc/resolv.conf";
+        if (ao_strcmp(path, rc) == 0) return path;
+    }
+
+    /* Rule 3b: /dev/shm & /dev/__parameters__ -> <root>/dev/... */
+    {
+        const char dshm[] = "/dev/shm";
+        const char dpar[] = "/dev/__parameters__";
+        if (ao_match_pfx(path, dshm) || ao_match_pfx(path, dpar)) {
+            size_t rlen = ao_strlen(root);
+            size_t plen = ao_strlen(path);
+            if (rlen + plen + 1 > buflen) return path;
+            ao_memcpy(buf, root, rlen);
+            ao_memcpy(buf + rlen, path, plen + 1);
+            return buf;
+        }
+    }
+
+    /* Rule 3c: /sys/bus/pci/devices -> <root>/run/empty-pci */
+    {
+        const char pci[] = "/sys/bus/pci/devices";
+        if (ao_match_pfx(path, pci) && (path[20] == '\0' || (path[20] == '/' && path[21] == '\0'))) {
+            const char epci[] = "/run/empty-pci";
+            size_t rlen = ao_strlen(root);
+            if (rlen + sizeof(epci) <= buflen) {
+                ao_memcpy(buf, root, rlen);
+                ao_memcpy(buf + rlen, epci, sizeof(epci));
+                return buf;
+            }
+        }
+    }
+
+    /* Rule 3d: virtual /proc kernel identity files */
+    if (path[1] == 'p' && path[2] == 'r' && path[3] == 'o' && path[4] == 'c' && path[5] == '/') {
+        const char p_ostype[] = "/proc/sys/kernel/ostype";
+        const char p_osrel[]  = "/proc/sys/kernel/osrelease";
+        const char p_ver[]    = "/proc/version";
+        const char r_ostype[] = "/usr/share/apt-ohos/proc/ostype";
+        const char r_osrel[]  = "/usr/share/apt-ohos/proc/osrelease";
+        const char r_ver[]    = "/usr/share/apt-ohos/proc/version";
+        const char *rel = NULL;
+        size_t rellen = 0;
+        if (ao_strcmp(path, p_ostype) == 0) { rel = r_ostype; rellen = sizeof(r_ostype); }
+        else if (ao_strcmp(path, p_osrel) == 0) { rel = r_osrel; rellen = sizeof(r_osrel); }
+        else if (ao_strcmp(path, p_ver) == 0) { rel = r_ver; rellen = sizeof(r_ver); }
+        if (rel != NULL) {
+            size_t rlen = ao_strlen(root);
+            if (rlen + rellen <= buflen) {
+                ao_memcpy(buf, root, rlen);
+                ao_memcpy(buf + rlen, rel, rellen);
+                return buf;
+            }
+        }
+    }
+
     if (is_passthrough(path)) return path;
     if (is_mapped(path)) {
         size_t rlen = ao_strlen(root);
@@ -1073,7 +1132,7 @@ static void static_svc_dispatch(uint64_t *regs) {
         if (r == 0 && regs[0] != 0 && root_is_active(get_root())) {
             char *u = (char *)(uintptr_t)regs[0];
             const char sysn[] = "Linux";
-            const char rel[]  = "6.8.0-ohos";
+            const char rel[]  = "6.8.0-45-generic";
             ao_memcpy(u + 0, sysn, sizeof(sysn));
             ao_memcpy(u + 130, rel, sizeof(rel));
         }

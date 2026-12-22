@@ -13,16 +13,6 @@ static const char *const PASSTHROUGH_PREFIXES[] = {
     "/storage",
     "/mnt",
     "/media",
-    "/data",
-    "/system",
-    "/vendor",
-    "/chip_prod",
-    "/config",
-    "/cust",
-    "/module_update",
-    "/preload",
-    "/sys_prod",
-    "/version",
     NULL
 };
 
@@ -47,6 +37,16 @@ static const char *const MAPPED_PREFIXES[] = {
     "/cdrom",
     "/nonexistent",
     "/lost+found",
+    "/data",
+    "/system",
+    "/vendor",
+    "/chip_prod",
+    "/config",
+    "/cust",
+    "/module_update",
+    "/preload",
+    "/sys_prod",
+    "/version",
     NULL
 };
 
@@ -105,6 +105,10 @@ int apt_ohos_translate_path(const char *root, const char *path,
 
     /* Rule 3: already under root -> idempotent unchanged */
     if (match_prefix(path, root))
+        return 0;
+
+    /* Rule 3a: keep narrow exact-match passthrough for /system/etc/resolv.conf */
+    if (strcmp(path, "/system/etc/resolv.conf") == 0)
         return 0;
 
     /* Rule 4: passthrough prefix -> unchanged */
