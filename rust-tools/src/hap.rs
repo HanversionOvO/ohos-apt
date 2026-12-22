@@ -343,6 +343,17 @@ pub fn normalize_hdc_addr(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+    // Reject any line containing whitespace or status markers like "\tUnauthorized"
+    if trimmed.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    if trimmed.starts_with('[')
+        || trimmed.eq_ignore_ascii_case("Unauthorized")
+        || trimmed.eq_ignore_ascii_case("Offline")
+        || trimmed.eq_ignore_ascii_case("Unknown")
+    {
+        return None;
+    }
     if trimmed.chars().all(|c| c.is_ascii_digit()) {
         let port = trimmed.parse::<u16>().ok()?;
         if port == 0 {
@@ -366,12 +377,15 @@ fn hdc_cache_path() -> PathBuf {
 
 pub fn read_cached_hdc_target() -> Option<String> {
     let text = fs::read_to_string(hdc_cache_path()).ok()?;
-    normalize_hdc_addr(&text)
+    let line = text.lines().next().unwrap_or("").trim();
+    normalize_hdc_addr(line)
 }
 
 pub fn write_cached_hdc_target(target: &str) {
-    if target.contains(':') {
-        let _ = fs::write(hdc_cache_path(), format!("{}\n", target.trim()));
+    if let Some(clean) = normalize_hdc_addr(target) {
+        if clean.contains(':') {
+            let _ = fs::write(hdc_cache_path(), format!("{}\n", clean));
+        }
     }
 }
 
@@ -454,71 +468,131 @@ fn detect_local_ipv4_addrs() -> Vec<String> {
     lan
 }
 
-pub fn list_hdc_targets() -> Vec<String> {
-    let Some(hdc) = find_host_tool("hdc") else {
-        return Vec::new();
+#[derive(Default, Clone, Debug)]
+pub struct HdcTargetList {
+    pub connected: Vec<String>,
+    pub unauthorized: Vec<String>,
+}
+
+fn parse_hdc_target_line(line: &str, connected: &mut Vec<String>, unauthorized: &mut Vec<String>) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with("[Empty]") || trimmed.starts_with("[Fail]") {
+        return;
+    }
+    let cols: Vec<&str> = trimmed.split_whitespace().collect();
+    if cols.is_empty() {
+        return;
+    }
+    let Some(key) = normalize_hdc_addr(cols[0]) else {
+        return;
     };
+
+    // Handle both `hdc list targets -v` (`key TCP Connected/Unauthorized/Offline host hdc`)
+    // and `hdc list targets` (`key` or `key Unauthorized` / `key Offline`)
+    let mut is_unauthorized = false;
+    let mut is_offline = false;
+    for col in cols.iter().skip(1) {
+        if col.eq_ignore_ascii_case("Unauthorized") {
+            is_unauthorized = true;
+        } else if col.eq_ignore_ascii_case("Offline") || col.eq_ignore_ascii_case("Unknown") {
+            is_offline = true;
+        }
+    }
+
+    if is_unauthorized {
+        if !unauthorized.iter().any(|x| x == &key) {
+            unauthorized.push(key);
+        }
+        return;
+    }
+    if is_offline {
+        return;
+    }
+    if !connected.iter().any(|x| x == &key) {
+        connected.push(key);
+    }
+}
+
+pub fn list_hdc_targets_detailed() -> HdcTargetList {
+    let Some(hdc) = find_host_tool("hdc") else {
+        return HdcTargetList::default();
+    };
+    let mut list = HdcTargetList::default();
+
+    // Always prefer `hdc list targets -v` which explicitly includes Connected/Unauthorized/Offline state.
     if let Ok(out) = Command::new(&hdc)
         .args(["list", "targets", "-v"])
         .env("PATH", host_path_env())
         .output()
     {
-        let mut connected: Vec<String> = Vec::new();
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with("[Empty]") || trimmed.starts_with("[Fail]") {
-                continue;
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                parse_hdc_target_line(line, &mut list.connected, &mut list.unauthorized);
             }
-            let cols: Vec<&str> = trimmed.split_whitespace().collect();
-            if cols.is_empty() {
-                continue;
-            }
-            let key = cols[0];
-            if key == "[Empty]" || key.starts_with("[Fail]") {
-                continue;
-            }
-            if cols.len() >= 3 {
-                let state = cols[2];
-                if state.eq_ignore_ascii_case("Offline")
-                    || state.eq_ignore_ascii_case("Unauthorized")
-                    || state.eq_ignore_ascii_case("Unknown")
-                {
-                    continue;
-                }
-            }
-            if !connected.iter().any(|x| x == key) {
-                connected.push(key.to_string());
-            }
-        }
-        if !connected.is_empty() {
-            // Prefer local loopback targets when multiple devices are connected
-            connected.sort_by_key(|k| if k.starts_with("127.0.0.1:") { 0 } else { 1 });
-            return connected;
+            list.connected
+                .sort_by_key(|k| if k.starts_with("127.0.0.1:") { 0 } else { 1 });
+            list.unauthorized
+                .sort_by_key(|k| if k.starts_with("127.0.0.1:") { 0 } else { 1 });
+            return list;
         }
     }
 
-    let Ok(out) = Command::new(&hdc)
+    if let Ok(out) = Command::new(&hdc)
         .args(["list", "targets"])
         .env("PATH", host_path_env())
         .output()
-    else {
-        return Vec::new();
-    };
-    let mut targets: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty() && !l.starts_with("[Empty]") && !l.starts_with("[Fail]"))
-        .collect();
-    targets.sort_by_key(|k| if k.starts_with("127.0.0.1:") { 0 } else { 1 });
-    targets
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            parse_hdc_target_line(line, &mut list.connected, &mut list.unauthorized);
+        }
+        list.connected
+            .sort_by_key(|k| if k.starts_with("127.0.0.1:") { 0 } else { 1 });
+        list.unauthorized
+            .sort_by_key(|k| if k.starts_with("127.0.0.1:") { 0 } else { 1 });
+    }
+    list
 }
 
-fn try_hdc_tconn(hdc: &Path, addr: &str) -> Result<String, String> {
-    let out = Command::new(hdc)
+#[allow(dead_code)]
+pub fn list_hdc_targets() -> Vec<String> {
+    list_hdc_targets_detailed().connected
+}
+
+/// Detect HarmonyOS `hdc_credential` HUKS key desync (`DecryptPwd: Invalid pwd len`) in ~/.hdc/hdc.log tail.
+pub fn detect_hdc_key_desync() -> bool {
+    let log_path = home_dir().join(".hdc/hdc.log");
+    let Ok(bytes) = fs::read(&log_path) else {
+        return false;
+    };
+    let tail_start = bytes.len().saturating_sub(16 * 1024);
+    let tail = String::from_utf8_lossy(&bytes[tail_start..]);
+    let last_ok = tail.rfind("load prikey success");
+    let last_bad = tail
+        .rfind("Invalid pwd len")
+        .or_else(|| tail.rfind("load prikey from file"));
+    match (last_bad, last_ok) {
+        (Some(b), Some(o)) => b > o,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+enum TconnOutcome {
+    Connected(String),
+    Unauthorized(String),
+    KeyDesync(String),
+    Failed(String),
+}
+
+fn try_hdc_tconn(hdc: &Path, addr: &str) -> TconnOutcome {
+    let out = match Command::new(hdc)
         .args(["tconn", addr])
         .env("PATH", host_path_env())
         .output()
-        .map_err(|e| format!("执行 hdc tconn {} 失败: {}", addr, e))?;
+    {
+        Ok(o) => o,
+        Err(e) => return TconnOutcome::Failed(format!("执行 hdc tconn {} 失败: {}", addr, e)),
+    };
 
     let combined = format!(
         "{} {}",
@@ -527,22 +601,111 @@ fn try_hdc_tconn(hdc: &Path, addr: &str) -> Result<String, String> {
     );
     let msg = combined.trim().to_string();
 
-    let targets = list_hdc_targets();
-    if targets.iter().any(|t| t == addr) {
+    let detailed = list_hdc_targets_detailed();
+    if detailed.connected.iter().any(|t| t == addr) {
         write_cached_hdc_target(addr);
-        return Ok(addr.to_string());
+        return TconnOutcome::Connected(addr.to_string());
     }
-    if (msg.contains("Connect OK") || msg.contains("already connected")) && !targets.is_empty() {
-        let chosen = targets[0].clone();
+    if (msg.contains("Connect OK") || msg.contains("already connected"))
+        && !detailed.connected.is_empty()
+    {
+        let chosen = detailed.connected[0].clone();
         write_cached_hdc_target(&chosen);
-        return Ok(chosen);
+        return TconnOutcome::Connected(chosen);
+    }
+    if let Some(unauth) = detailed
+        .unauthorized
+        .iter()
+        .find(|t| t.as_str() == addr)
+        .or_else(|| detailed.unauthorized.first())
+    {
+        return TconnOutcome::Unauthorized(unauth.clone());
+    }
+    if detect_hdc_key_desync() {
+        return TconnOutcome::KeyDesync(addr.to_string());
     }
 
-    Err(if msg.is_empty() {
+    TconnOutcome::Failed(if msg.is_empty() {
         format!("hdc tconn {} 连接失败", addr)
     } else {
         format!("hdc tconn {}: {}", addr, msg)
     })
+}
+
+fn format_unauthorized_err(addr: &str) -> String {
+    format!(
+        "已连接本机 HDC ({})，当前处于等待授权状态 (Unauthorized)。请在系统弹出的「允许无线调试」对话框中点击「允许」，完成后按 R 刷新（或重试命令）。",
+        addr
+    )
+}
+
+fn format_key_desync_err(addr: &str) -> String {
+    format!(
+        "连接 {} 时本机 HDC 私钥 (~/.harmony/hdckey) 与系统密钥服务不同步 (DecryptPwd 失败)。请运行 `apt-ohos hdc-reset-key`（或在 TUI 按 K）备份并重建本地 HDC 密钥后重新授权。",
+        addr
+    )
+}
+
+pub fn reset_hdc_key(emitter: &EventEmitter) -> Result<String, String> {
+    let hdc = find_host_tool("hdc")
+        .ok_or_else(|| "未找到 hdc 工具，请先安装签名工具链（apt-ohos setup-signing-tools）。".to_string())?;
+    let harmony_dir = home_dir().join(".harmony");
+    let backup_dir = harmony_dir.join(format!("backup-{}", std::process::id()));
+
+    let mut backed_up = false;
+    for name in ["hdckey", "hdckey.key", "hdckey.pub"] {
+        let src = harmony_dir.join(name);
+        if src.is_file() {
+            fs::create_dir_all(&backup_dir)
+                .map_err(|e| format!("创建备份目录 {} 失败: {}", backup_dir.display(), e))?;
+            let dst = backup_dir.join(name);
+            fs::copy(&src, &dst)
+                .map_err(|e| format!("备份 {} 失败: {}", src.display(), e))?;
+            fs::remove_file(&src)
+                .map_err(|e| format!("清理旧密钥 {} 失败: {}", src.display(), e))?;
+            backed_up = true;
+        }
+    }
+    let _ = fs::remove_file(hdc_cache_path());
+
+    if backed_up {
+        emitter.log(&format!("已备份旧 HDC 密钥至: {}", backup_dir.display()));
+    } else {
+        emitter.log("未发现旧 HDC 密钥，将直接初始化新密钥。");
+    }
+
+    emitter.log("正在重启本地 hdc 服务进程...");
+    let _ = Command::new(&hdc)
+        .arg("kill")
+        .env("PATH", host_path_env())
+        .output();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+
+    if let Some(port) = detect_system_hdc_port() {
+        let addr = format!("127.0.0.1:{}", port);
+        emitter.log(&format!("正在触发新密钥生成并连接本机动态端口 {} ...", addr));
+        match try_hdc_tconn(&hdc, &addr) {
+            TconnOutcome::Connected(t) => {
+                emitter.log(&format!("✓ 新密钥已生效并连接设备: {}", t));
+                return Ok(format!("HDC 密钥已重建并连接设备: {}", t));
+            }
+            TconnOutcome::Unauthorized(t) => {
+                emitter.log(&format!("✓ 新密钥已生成并连通 {}，请在系统弹窗点击「允许」完成授权。", t));
+                return Ok(format!(
+                    "HDC 密钥已重建并连通 {}，请在系统弹出的「允许无线调试」窗口中点击「允许」后按 R 刷新。",
+                    t
+                ));
+            }
+            TconnOutcome::KeyDesync(_) | TconnOutcome::Failed( _ ) => {
+                return Ok(format!(
+                    "旧 HDC 密钥已备份并清理，请确认无线调试已开启后手动连接 {}。",
+                    addr
+                ));
+            }
+        }
+    }
+
+    Ok("旧 HDC 密钥已备份并清理。请开启无线调试后按 T 连接（或运行 apt-ohos hdc-connect）。".to_string())
 }
 
 pub fn connect_hdc_target(raw_addr: &str, emitter: &EventEmitter) -> Result<String, String> {
@@ -554,24 +717,29 @@ pub fn connect_hdc_target(raw_addr: &str, emitter: &EventEmitter) -> Result<Stri
     }
 
     let addr = normalize_hdc_addr(trimmed)
-        .ok_or_else(|| format!("无效的 HDC 地址或端口号: {}（示例: 127.0.0.1:39599 或 39599）", trimmed))?;
+        .ok_or_else(|| format!("无效的 HDC 地址或端口号: {}（示例: 127.0.0.1:34713 或 34713）", trimmed))?;
     let hdc = find_host_tool("hdc")
         .ok_or_else(|| "未找到 hdc 工具，请先安装签名工具链（apt-ohos setup-signing-tools）。".to_string())?;
 
-    let existing = list_hdc_targets();
-    if existing.iter().any(|t| t == &addr) {
+    let existing = list_hdc_targets_detailed();
+    if existing.connected.iter().any(|t| t == &addr) {
         write_cached_hdc_target(&addr);
         emitter.log(&format!("HarmonyOS 设备已处于连接状态: {}", addr));
         return Ok(addr);
     }
+    if existing.unauthorized.iter().any(|t| t == &addr) {
+        return Err(format_unauthorized_err(&addr));
+    }
 
     emitter.log(&format!("正在连接 HarmonyOS 设备: {} ...", addr));
     match try_hdc_tconn(&hdc, &addr) {
-        Ok(target) => {
+        TconnOutcome::Connected(target) => {
             emitter.log(&format!("✓ 已成功连接 HarmonyOS 设备: {}", target));
             Ok(target)
         }
-        Err(e) => Err(format!(
+        TconnOutcome::Unauthorized(target) => Err(format_unauthorized_err(&target)),
+        TconnOutcome::KeyDesync(target) => Err(format_key_desync_err(&target)),
+        TconnOutcome::Failed(e) => Err(format!(
             "连接 {} 失败（{}）。请确认已在「设置 → 系统 → 开发者选项 → 无线调试」中开启无线调试、核对当前动态端口号，并在弹出的调试授权框中点击允许。",
             addr, e
         )),
@@ -584,25 +752,34 @@ pub fn ensure_hdc_target() -> Result<String, String> {
     // 1. Explicit override via CLI (--hdc-target) or APT_OHOS_HDC_TARGET env var
     if let Ok(raw_override) = env::var("APT_OHOS_HDC_TARGET") {
         if let Some(override_addr) = normalize_hdc_addr(&raw_override) {
-            let existing = list_hdc_targets();
-            if existing.iter().any(|t| t == &override_addr) {
+            let existing = list_hdc_targets_detailed();
+            if existing.connected.iter().any(|t| t == &override_addr) {
                 write_cached_hdc_target(&override_addr);
                 return Ok(override_addr);
             }
-            return try_hdc_tconn(&hdc, &override_addr).map_err(|e| {
-                format!(
+            if existing.unauthorized.iter().any(|t| t == &override_addr) {
+                return Err(format_unauthorized_err(&override_addr));
+            }
+            return match try_hdc_tconn(&hdc, &override_addr) {
+                TconnOutcome::Connected(t) => Ok(t),
+                TconnOutcome::Unauthorized(t) => Err(format_unauthorized_err(&t)),
+                TconnOutcome::KeyDesync(t) => Err(format_key_desync_err(&t)),
+                TconnOutcome::Failed(e) => Err(format!(
                     "无法连接到指定的 HDC 地址 {}（{}）。请确认无线调试已开启、端口无误且本机已完成授权。",
                     override_addr, e
-                )
-            });
+                )),
+            };
         }
     }
 
-    // 2. Already connected target (USB / DevEco / previously connected wireless debugging)
-    let targets = list_hdc_targets();
-    if let Some(first) = targets.into_iter().next() {
+    // 2. Already connected or awaiting-authorization target (avoid spamming tconn over Unauthorized!)
+    let existing = list_hdc_targets_detailed();
+    if let Some(first) = existing.connected.into_iter().next() {
         write_cached_hdc_target(&first);
         return Ok(first);
+    }
+    if let Some(unauth) = existing.unauthorized.into_iter().next() {
+        return Err(format_unauthorized_err(&unauth));
     }
 
     // 3. Dynamic discovery: native HarmonyOS `param get persist.hdc.port` + cached last working target
@@ -625,8 +802,11 @@ pub fn ensure_hdc_target() -> Result<String, String> {
     }
 
     for cand in &candidates {
-        if let Ok(target) = try_hdc_tconn(&hdc, cand) {
-            return Ok(target);
+        match try_hdc_tconn(&hdc, cand) {
+            TconnOutcome::Connected(target) => return Ok(target),
+            TconnOutcome::Unauthorized(target) => return Err(format_unauthorized_err(&target)),
+            TconnOutcome::KeyDesync(target) => return Err(format_key_desync_err(&target)),
+            TconnOutcome::Failed(_) => continue,
         }
     }
 
@@ -1042,6 +1222,12 @@ pub fn print_auth_json() {
     let auth = check_auth_status();
     let detected_port = detect_system_hdc_port().map(|p| p.to_string());
     let target = ensure_hdc_target().ok();
+    let unauthorized = if target.is_none() {
+        list_hdc_targets_detailed().unauthorized.into_iter().next()
+    } else {
+        None
+    };
+    let key_desync = target.is_none() && unauthorized.is_none() && detect_hdc_key_desync();
     let hap = target
         .as_deref()
         .map(is_hap_installed_on_target)
@@ -1051,7 +1237,7 @@ pub fn print_auth_json() {
     let has_sign = find_host_tool("hap-sign-tool").is_some();
     let ready = auth.has_devecocli && has_hdc && has_sign;
     println!(
-        "{{\"hasBrew\":{},\"hasDevecocli\":{},\"hasHdc\":{},\"hasHapSignTool\":{},\"signingToolsReady\":{},\"loggedIn\":{},\"user\":{},\"hdcTarget\":{},\"hdcDetectedPort\":{},\"hapInstalled\":{}}}",
+        "{{\"hasBrew\":{},\"hasDevecocli\":{},\"hasHdc\":{},\"hasHapSignTool\":{},\"signingToolsReady\":{},\"loggedIn\":{},\"user\":{},\"hdcTarget\":{},\"hdcDetectedPort\":{},\"hdcUnauthorizedTarget\":{},\"hdcKeyDesync\":{},\"hapInstalled\":{}}}",
         has_brew,
         auth.has_devecocli,
         has_hdc,
@@ -1061,6 +1247,8 @@ pub fn print_auth_json() {
         json_opt_str(&auth.user),
         json_opt_str(&target),
         json_opt_str(&detected_port),
+        json_opt_str(&unauthorized),
+        key_desync,
         hap,
     );
 }

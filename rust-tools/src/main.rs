@@ -11,8 +11,8 @@ use deploy::{
     DEFAULT_ROOT,
 };
 use hap::{
-    connect_hdc_target, home_dir, print_auth_json, print_decrypt_test, setup_signing_tools,
-    sign_and_install_hap, uninstall_hap,
+    connect_hdc_target, home_dir, print_auth_json, print_decrypt_test, reset_hdc_key,
+    setup_signing_tools, sign_and_install_hap, uninstall_hap,
 };
 use json::EventEmitter;
 use update::{print_check_update_json, self_update, UpdateConfig};
@@ -67,6 +67,7 @@ fn usage() {
            hap-sign-install --hap <unsigned.hap> [--force-sign] [--hdc-target <ip:port|port>] [--json]\n\
            hap-uninstall [--hdc-target <ip:port|port>] [--json]\n\
            hdc-connect [<ip:port|port|auto>] [--addr <ip:port|port>] [--json]\n\
+           hdc-reset-key [--json]\n\
            setup-signing-tools [--json]\n\
            set-mirror --mirror <url> [--root <dir>]\n\
            configure-env [--root <dir>] [--bin-dir <dir>] [--json]\n\
@@ -233,6 +234,7 @@ fn main() {
             connect_hdc_target(&addr, &emitter)
                 .map(|target| emitter.done(true, &format!("已连接 HarmonyOS 设备: {}", target)))
         }
+        "hdc-reset-key" => reset_hdc_key(&emitter).map(|msg| emitter.done(true, &msg)),
         "setup-signing-tools" => setup_signing_tools(&emitter),
         "set-mirror" => {
             let mut root = default_root();

@@ -49,6 +49,7 @@ fi
 tar -C "$PROJECT_DIR/tui/dist" -czf "$DIST_DIR/apt-ohos-tui-ohos-arm64.tar.gz" apt-ohos
 
 echo "==> [3/5] Verifying native core & runtime build artifacts..."
+HAVE_RUNTIME_BUILD=1
 for req in \
     "$CLI_BIN" \
     "$STATIC_RT" \
@@ -57,39 +58,53 @@ for req in \
     "$GLIBC_OUT/sbin/ldconfig" \
     "$DPKG_BIN" \
     "$VIRGL_BIN" \
-    "$WM_BRIDGE" \
-    "$UNSIGNED_HAP"; do
+    "$WM_BRIDGE"; do
     if [[ ! -e "$req" ]]; then
-        echo "ERROR: Missing required artifact: $req" >&2
-        exit 1
+        HAVE_RUNTIME_BUILD=0
+        MISSING_RT_REQ="$req"
+        break
     fi
 done
 
 echo "==> [4/5] Packaging apt-ohos-runtime-arm64.tar.gz & unsigned HAP..."
-STAGE="$(mktemp -d /tmp/apt-ohos-pkg-XXXXXX)"
-trap 'rm -rf "$STAGE"' EXIT
+if [[ "$HAVE_RUNTIME_BUILD" -eq 1 ]]; then
+    STAGE="$(mktemp -d /tmp/apt-ohos-pkg-XXXXXX)"
+    trap 'rm -rf "$STAGE"' EXIT
 
-mkdir -p "$STAGE/glibc/lib64" "$STAGE/glibc/lib" "$STAGE/glibc/sbin" \
-         "$STAGE/static-rt" "$STAGE/dpkg" "$STAGE/bin" "$STAGE/rootfs-overlay"
+    mkdir -p "$STAGE/glibc/lib64" "$STAGE/glibc/lib" "$STAGE/glibc/sbin" \
+             "$STAGE/static-rt" "$STAGE/dpkg" "$STAGE/bin" "$STAGE/rootfs-overlay"
 
-cp -a "$GLIBC_OUT/lib64/"* "$STAGE/glibc/lib64/"
-cp -a "$GLIBC_OUT/lib/ld-linux-aarch64.so.1" "$STAGE/glibc/lib/ld-linux-aarch64.so.1"
-cp -f "$GLIBC_OUT/sbin/ldconfig" "$STAGE/glibc/sbin/ldconfig"
-if [[ -d "$GLIBC_OUT/usr/lib/gconv" ]]; then
-    mkdir -p "$STAGE/glibc/usr/lib/gconv"
-    cp -a "$GLIBC_OUT/usr/lib/gconv/"* "$STAGE/glibc/usr/lib/gconv/"
+    cp -a "$GLIBC_OUT/lib64/"* "$STAGE/glibc/lib64/"
+    cp -a "$GLIBC_OUT/lib/ld-linux-aarch64.so.1" "$STAGE/glibc/lib/ld-linux-aarch64.so.1"
+    cp -f "$GLIBC_OUT/sbin/ldconfig" "$STAGE/glibc/sbin/ldconfig"
+    if [[ -d "$GLIBC_OUT/usr/lib/gconv" ]]; then
+        mkdir -p "$STAGE/glibc/usr/lib/gconv"
+        cp -a "$GLIBC_OUT/usr/lib/gconv/"* "$STAGE/glibc/usr/lib/gconv/"
+    fi
+    cp -f "$STATIC_RT" "$STAGE/static-rt/ld-static-apt-ohos.so"
+    cp -f "$DPKG_BIN" "$STAGE/dpkg/dpkg"
+    cp -f "$CLI_BIN" "$STAGE/bin/apt-ohos-core"
+    cp -f "$VIRGL_BIN" "$STAGE/bin/virgl_test_server"
+    cp -f "$WM_BRIDGE" "$STAGE/bin/apt-ohos-wm-bridge"
+    cp -a "$PROJECT_DIR/rootfs-overlay/." "$STAGE/rootfs-overlay/"
+
+    tar -C "$STAGE" -czf "$DIST_DIR/apt-ohos-runtime-arm64.tar.gz" .
+elif [[ -f "$DIST_DIR/apt-ohos-runtime-arm64.tar.gz" ]]; then
+    echo "    (Reusing existing $DIST_DIR/apt-ohos-runtime-arm64.tar.gz; missing build dir artifact: $MISSING_RT_REQ)"
+else
+    echo "ERROR: Missing required artifact: $MISSING_RT_REQ (and no existing $DIST_DIR/apt-ohos-runtime-arm64.tar.gz)" >&2
+    exit 1
 fi
-cp -f "$STATIC_RT" "$STAGE/static-rt/ld-static-apt-ohos.so"
-cp -f "$DPKG_BIN" "$STAGE/dpkg/dpkg"
-cp -f "$CLI_BIN" "$STAGE/bin/apt-ohos-core"
-cp -f "$VIRGL_BIN" "$STAGE/bin/virgl_test_server"
-cp -f "$WM_BRIDGE" "$STAGE/bin/apt-ohos-wm-bridge"
-cp -a "$PROJECT_DIR/rootfs-overlay/." "$STAGE/rootfs-overlay/"
 
-tar -C "$STAGE" -czf "$DIST_DIR/apt-ohos-runtime-arm64.tar.gz" .
-
-cp -f "$UNSIGNED_HAP" "$DIST_DIR/apt-ohos-display-unsigned.hap"
-chmod 0644 "$DIST_DIR/apt-ohos-display-unsigned.hap"
+if [[ -f "$UNSIGNED_HAP" ]]; then
+    cp -f "$UNSIGNED_HAP" "$DIST_DIR/apt-ohos-display-unsigned.hap"
+    chmod 0644 "$DIST_DIR/apt-ohos-display-unsigned.hap"
+elif [[ -f "$DIST_DIR/apt-ohos-display-unsigned.hap" ]]; then
+    echo "    (Reusing existing $DIST_DIR/apt-ohos-display-unsigned.hap)"
+else
+    echo "ERROR: Missing required artifact: $UNSIGNED_HAP" >&2
+    exit 1
+fi
 
 # Keep website/install.sh and dist/install.sh synced with root install.sh
 if [[ -f "$PROJECT_DIR/install.sh" ]]; then

@@ -30,6 +30,7 @@ import {
   queryAuth,
   queryStatus,
   queryUpdate,
+  resetHdcKey,
   runEngineStream,
   ubuntuEnv,
 } from "./engine";
@@ -88,7 +89,8 @@ function printCliHelp(): void {
     --dist-dir <dir>           本地 Release 制品目录
     --release-base <url>       自定义 Release 下载基址
   apt-ohos gui-install         单独安装 Linux GUI + GPU 与自动签装 HAP
-  apt-ohos hdc-connect [地址]  自动动态探测或手动连接本机 HDC 无线调试端口（如 127.0.0.1:39599 或 39599）
+  apt-ohos hdc-connect [地址]  自动动态探测或手动连接本机 HDC 无线调试端口（如 127.0.0.1:34713 或 34713）
+  apt-ohos hdc-reset-key       备份并重建本机 ~/.harmony/hdckey 密钥（修复 DecryptPwd 鉴权失败）
   apt-ohos setup-signing-tools 一键自动安装缺失的 HAP 签名工具链（HarmonyBrew / hdc / hap-sign-tool / devecocli）
   apt-ohos update [选项]       检查并无损原地更新 apt-ohos、核心运行时与已安装的 HAP
     --check                    仅检查版本差异（不执行更新）
@@ -224,7 +226,7 @@ async function handleNonInteractive(rawArgv: string[]): Promise<boolean> {
     process.exit(await proc.exited);
   }
 
-  if (sub === "gui-install" || sub === "hdc-connect" || sub === "setup-signing-tools" || sub === "repair" || sub === "hap-sign-install" || sub === "service" || sub === "set-mirror" || sub === "configure-env") {
+  if (sub === "gui-install" || sub === "hdc-connect" || sub === "hdc-reset-key" || sub === "setup-signing-tools" || sub === "repair" || sub === "hap-sign-install" || sub === "service" || sub === "set-mirror" || sub === "configure-env") {
     const engine = findEngineBinary();
     const proc = Bun.spawn([engine, ...argv], {
       stdin: "inherit",
@@ -487,12 +489,23 @@ class FullscreenTui {
   }
 
   private async refreshStatus(): Promise<void> {
-    const [st, au] = await Promise.all([
-      queryStatus(this.state.installRoot),
-      queryAuth(),
-    ]);
+    // Query status once (avoiding concurrent `hdc tconn` races between status & auth-status!)
+    const st = await queryStatus(this.state.installRoot);
     this.state.status = st;
-    this.state.auth = au;
+    this.state.auth = {
+      hasBrew: st.hasBrew,
+      hasDevecocli: st.hasDevecocli,
+      hasHdc: st.hasHdc,
+      hasHapSignTool: st.hasHapSignTool,
+      signingToolsReady: st.signingToolsReady,
+      loggedIn: st.huaweiLoggedIn,
+      user: st.huaweiUser,
+      hdcTarget: st.hdcTarget,
+      hdcDetectedPort: st.hdcDetectedPort,
+      hdcUnauthorizedTarget: st.hdcUnauthorizedTarget,
+      hdcKeyDesync: st.hdcKeyDesync,
+      hapInstalled: st.hapInstalled,
+    };
     if (st.mirror) {
       const idx = MIRROR_PRESETS.findIndex((m) => m.url === st.mirror);
       if (idx >= 0) {
@@ -656,6 +669,12 @@ class FullscreenTui {
       return `${context}需要登录华为开发者账号以自动申请调试证书与 Profile，按 Enter 立即登录。`;
     }
     if (!auth.hdcTarget) {
+      if (auth.hdcUnauthorizedTarget) {
+        return `已连通本机 HDC (${auth.hdcUnauthorizedTarget})，正等待系统调试授权！请在系统弹出的「允许无线调试」窗口中点击「允许」，完成后按 Enter / R 刷新。`;
+      }
+      if (auth.hdcKeyDesync) {
+        return `检测到本机 HDC 密钥 (~/.harmony/hdckey) 与系统密钥服务不同步 (DecryptPwd 失败)。按 K（或 Enter）一键备份并重建密钥，随后在系统弹窗点击「允许」即可连接。`;
+      }
       return auth.hdcDetectedPort
         ? `已动态探测到系统调试端口 ${auth.hdcDetectedPort}，但 HDC 尚未完成连接。请确认「无线调试」已开启并允许授权，按 Enter/T 连接或修改端口。`
         : `${context}需要连接本机 HDC 无线调试。请开启「设置 → 系统 → 开发者选项 → 无线调试」，按 Enter/T 输入当前动态端口。`;
@@ -683,14 +702,26 @@ class FullscreenTui {
     this.state.authNotice = `正在尝试连接本机 HDC (${addr === "auto" ? "自动动态探测" : addr})...`;
     this.render();
     const res = await connectHdcTarget(addr);
-    this.state.auth = await queryAuth();
     await this.refreshStatus();
-    if (res.ok && this.state.auth.hdcTarget) {
+    if (res.ok && this.state.auth?.hdcTarget) {
       if (this.state.auth.signingToolsReady && this.state.auth.loggedIn && this.state.authReturnTarget !== "dashboard") {
         this.state.authNotice = `✓ 本机 HDC 已连接 (${this.state.auth.hdcTarget})，所有条件已就绪！按 Enter / C 继续。`;
       } else {
         this.state.authNotice = `✓ 本机 HDC 已连接 (${this.state.auth.hdcTarget})！`;
       }
+    } else {
+      this.state.authNotice = `✗ ${res.message}`;
+    }
+    this.render();
+  }
+
+  private async triggerHdcResetKey(): Promise<void> {
+    this.state.authNotice = "正在备份旧 ~/.harmony/hdckey、重启 hdc 并重新生成密钥...";
+    this.render();
+    const res = await resetHdcKey();
+    await this.refreshStatus();
+    if (res.ok) {
+      this.state.authNotice = `✓ ${res.message}`;
     } else {
       this.state.authNotice = `✗ ${res.message}`;
     }
@@ -731,13 +762,42 @@ class FullscreenTui {
       }
       return;
     }
+    if (seq === "k" || seq === "K") {
+      if (!this.state.auth?.hasHdc) {
+        this.state.authNotice = "当前尚未安装 hdc 工具，请先按 I 一键安装签名工具链。";
+        this.render();
+      } else {
+        void this.triggerHdcResetKey();
+      }
+      return;
+    }
     if (seq === "\r" || seq === "\n") {
       if (!this.state.auth?.signingToolsReady) {
         void this.triggerInstallSigningTools();
       } else if (!this.state.auth.loggedIn) {
         void this.triggerHuaweiLogin();
       } else if (!this.state.auth.hdcTarget) {
-        this.openHdcEditor();
+        if (this.state.auth.hdcKeyDesync) {
+          void this.triggerHdcResetKey();
+        } else if (this.state.auth.hdcUnauthorizedTarget) {
+          void (async () => {
+            this.state.authNotice = "正在检测系统无线调试授权状态...";
+            this.render();
+            await this.refreshStatus();
+            if (this.state.auth?.signingToolsReady && this.state.auth?.loggedIn && this.state.auth?.hdcTarget) {
+              if (this.state.authReturnTarget !== "dashboard") {
+                this.continueFromAuth();
+                return;
+              }
+              this.state.authNotice = `✓ 本机 HDC 已授权连接 (${this.state.auth.hdcTarget})！`;
+            } else {
+              this.state.authNotice = this.buildAuthMissingNotice("自动签装 HAP ");
+            }
+            this.render();
+          })();
+        } else {
+          this.openHdcEditor();
+        }
       } else if (this.state.authReturnTarget !== "dashboard") {
         this.continueFromAuth();
       } else {
@@ -753,9 +813,8 @@ class FullscreenTui {
       void (async () => {
         this.state.authNotice = "正在重新检测签名工具、华为账号与动态 HDC 端口...";
         this.render();
-        this.state.auth = await queryAuth();
         await this.refreshStatus();
-        if (this.state.auth.signingToolsReady && this.state.auth.loggedIn && this.state.auth.hdcTarget) {
+        if (this.state.auth?.signingToolsReady && this.state.auth?.loggedIn && this.state.auth?.hdcTarget) {
           this.state.authNotice = `✓ 全部就绪：华为账号 (${this.state.auth.user}) · 本机 HDC (${this.state.auth.hdcTarget})！`;
           if (this.state.authReturnTarget !== "dashboard") {
             this.continueFromAuth();
@@ -807,9 +866,8 @@ class FullscreenTui {
       "==> 正在启动华为开发者账号登录 (devecocli auth login)...\n    请在弹出的浏览器页面完成授权后返回本终端。",
       false
     );
-    this.state.auth = await queryAuth();
     await this.refreshStatus();
-    if (this.state.auth.loggedIn) {
+    if (this.state.auth?.loggedIn) {
       if (!this.state.auth.hdcTarget && this.state.authReturnTarget !== "dashboard") {
         this.state.authNotice = this.buildAuthMissingNotice("华为账号已登录；签装 HAP 还");
         this.render();
@@ -1505,16 +1563,24 @@ class FullscreenTui {
         : "动态获取本机无线调试端口";
     const hdcStatusStr = auth?.hdcTarget
       ? `${C.cyan}${auth.hdcTarget}${C.reset}`
-      : auth?.hdcDetectedPort
-        ? `${C.amber}未连接 (探测到系统端口 ${auth.hdcDetectedPort})${C.reset}`
-        : `${C.amber}未连接 (请开启无线调试)${C.reset}`;
+      : auth?.hdcUnauthorizedTarget
+        ? `${C.amber}等待系统弹窗授权 (${auth.hdcUnauthorizedTarget})${C.reset}`
+        : auth?.hdcKeyDesync
+          ? `${C.coral}密钥不同步 (按 K 一键重置)${C.reset}`
+          : auth?.hdcDetectedPort
+            ? `${C.amber}未连接 (探测到系统端口 ${auth.hdcDetectedPort})${C.reset}`
+            : `${C.amber}未连接 (请开启无线调试)${C.reset}`;
 
     const primaryAction = !auth?.signingToolsReady
       ? `  ${badge("Enter / I", "info")} 一键自动安装缺失的签名工具链（HarmonyBrew + ohos-sdk-toolchains + devecocli）`
       : !auth.loggedIn
         ? `  ${badge("Enter", "info")} 立即登录华为开发者账号 (devecocli auth login)`
         : !auth.hdcTarget
-          ? `  ${badge("Enter / T", "info")} 输入并连接本机 HDC 无线调试端口（动态获取或手动指定）`
+          ? auth.hdcKeyDesync
+            ? `  ${badge("Enter / K", "warn")} 备份并一键重建本地 HDC 密钥（修复 DecryptPwd 鉴权失败）`
+            : auth.hdcUnauthorizedTarget
+              ? `  ${badge("Enter / R", "ok")} 我已在系统弹窗点击「允许」，立即刷新并继续`
+              : `  ${badge("Enter / T", "info")} 输入并连接本机 HDC 无线调试端口（动态获取或手动指定）`
           : this.state.authReturnTarget !== "dashboard"
             ? `  ${badge("Enter / C", "ok")} 全部就绪，立即继续自动签装显示容器 HAP`
             : `  ${badge("Enter", "info")} 重新登录华为开发者账号 (devecocli auth login)`;
@@ -1558,6 +1624,7 @@ class FullscreenTui {
       "",
       primaryAction,
       `  ${badge("  T  ", "info")} 手动输入 / 切换本机 HDC 无线调试端口 (IP:端口 或 仅端口号)`,
+      `  ${badge("  K  ", "warn")} 备份并重建本地 HDC 密钥（解决密钥与系统服务不同步问题）`,
       `  ${badge("  R  ", "ok")} 重新探测工具链、账号与动态 HDC 端口`,
       this.state.authReturnTarget !== "dashboard"
         ? `  ${badge("  S  ", "warn")} 跳过 HAP 签装（仅安装/更新核心环境，无需 HarmonyBrew/devecocli）`
@@ -1734,9 +1801,13 @@ class FullscreenTui {
         `${C.subtext}本机 HDC:${C.reset} ${
           st.hdcTarget
             ? `${C.cyan}${st.hdcTarget}${C.reset}`
-            : st.hdcDetectedPort
-              ? `${C.amber}未连接 (动态端口 ${st.hdcDetectedPort})${C.reset}`
-              : `${C.amber}未连接${C.reset}`
+            : st.hdcUnauthorizedTarget
+              ? `${C.amber}等待授权 (${st.hdcUnauthorizedTarget})${C.reset}`
+              : st.hdcKeyDesync
+                ? `${C.coral}密钥异常 (按 7→K 重置)${C.reset}`
+                : st.hdcDetectedPort
+                  ? `${C.amber}未连接 (动态端口 ${st.hdcDetectedPort})${C.reset}`
+                  : `${C.amber}未连接${C.reset}`
         }`,
       ],
       rightW,
@@ -1787,9 +1858,13 @@ class FullscreenTui {
           `${C.subtext}HDC:${C.reset} ${
             st.hdcTarget
               ? `${C.cyan}${st.hdcTarget}${C.reset}`
-              : st.hdcDetectedPort
-                ? `${C.amber}未连接 (端口 ${st.hdcDetectedPort})${C.reset}`
-                : `${C.coral}未连接${C.reset}`
+              : st.hdcUnauthorizedTarget
+                ? `${C.amber}等待授权 (${st.hdcUnauthorizedTarget})${C.reset}`
+                : st.hdcKeyDesync
+                  ? `${C.coral}密钥异常 (重置密钥)${C.reset}`
+                  : st.hdcDetectedPort
+                    ? `${C.amber}未连接 (端口 ${st.hdcDetectedPort})${C.reset}`
+                    : `${C.coral}未连接${C.reset}`
           }`,
       ],
       w,

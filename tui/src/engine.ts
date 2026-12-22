@@ -27,6 +27,8 @@ export interface SystemStatus {
   huaweiUser: string | null;
   hdcTarget: string | null;
   hdcDetectedPort: string | null;
+  hdcUnauthorizedTarget: string | null;
+  hdcKeyDesync: boolean;
   optWritable: boolean;
 }
 
@@ -40,6 +42,8 @@ export interface AuthStatus {
   user: string | null;
   hdcTarget: string | null;
   hdcDetectedPort: string | null;
+  hdcUnauthorizedTarget: string | null;
+  hdcKeyDesync: boolean;
   hapInstalled: boolean;
 }
 
@@ -249,6 +253,8 @@ export async function queryStatus(root = defaultRoot()): Promise<SystemStatus> {
       huaweiUser: null,
       hdcTarget: null,
       hdcDetectedPort: null,
+      hdcUnauthorizedTarget: null,
+      hdcKeyDesync: false,
       optWritable: true,
     };
   }
@@ -276,6 +282,8 @@ export async function queryAuth(): Promise<AuthStatus> {
       user: null,
       hdcTarget: null,
       hdcDetectedPort: null,
+      hdcUnauthorizedTarget: null,
+      hdcKeyDesync: false,
       hapInstalled: false,
     };
   }
@@ -284,6 +292,10 @@ export async function queryAuth(): Promise<AuthStatus> {
 export async function connectHdcTarget(addr: string): Promise<{ ok: boolean; message: string }> {
   const clean = addr.trim() || "auto";
   return runEngineStream(["hdc-connect", "--addr", clean], () => {});
+}
+
+export async function resetHdcKey(): Promise<{ ok: boolean; message: string }> {
+  return runEngineStream(["hdc-reset-key"], () => {});
 }
 
 export async function queryUpdate(root = defaultRoot(), distDir?: string): Promise<UpdateInfo> {
